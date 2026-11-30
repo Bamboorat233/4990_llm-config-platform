@@ -1,5 +1,6 @@
-"""Unit tests for GitHub issues #10 and #36: SQLite persistence."""
+"""Unit tests for GitHub issues #10, #36 and #56: SQLite persistence."""
 
+import hashlib
 import json
 import sqlite3
 
@@ -12,14 +13,19 @@ from app.store import (
     duplicate_config,
     find_by_hash,
     get_config,
+    find_artifact_by_sha,
+    get_artifact,
     get_run,
     get_score,
     init_db,
+    insert_artifact,
     insert_config,
     insert_run,
+    list_artifacts,
     list_configs,
     list_runs,
     list_scores_for_config,
+    rename_config,
     upsert_score,
 )
 
@@ -43,6 +49,7 @@ def test_init_db_creates_required_columns(db_path):
     assert columns == {
         "config_id", "config_hash", "model_id", "task_type",
         "run_status", "created_at", "created_by", "notes", "payload_json",
+        "name",
     }
 
 
@@ -299,3 +306,155 @@ def test_unlinked_same_log_deduplicates(db_path, tmp_path):
     second = insert_run(result, None, db_path)
     assert first == second
     assert len(list_runs(db_path=db_path)) == 1
+
+
+# Config display names.
+
+
+def test_rename_config_sets_and_clears_name(db_path):
+    cfg = example_config()
+    insert_config(cfg, db_path)
+    assert list_configs(db_path)[0]["name"] is None
+
+    assert rename_config(cfg.config_id, "  C1  ", db_path) == "C1"
+    assert list_configs(db_path)[0]["name"] == "C1"
+
+    assert rename_config(cfg.config_id, "", db_path) is None
+    assert list_configs(db_path)[0]["name"] is None
+
+
+def test_rename_config_keeps_fingerprint_and_payload(db_path):
+    cfg = example_config()
+    insert_config(cfg, db_path)
+    before = get_config(cfg.config_id, db_path)
+
+    rename_config(cfg.config_id, "C1", db_path)
+    assert get_config(cfg.config_id, db_path) == before
+    assert find_by_hash(config_fingerprint(cfg), db_path) == cfg.config_id
+
+
+def test_rename_config_rejects_taken_name_or_missing_config(db_path):
+    a = example_config()
+    b = example_config()
+    b.f.temperature = 0.75
+    insert_config(a, db_path)
+    insert_config(b, db_path)
+    rename_config(a.config_id, "C1", db_path)
+
+    with pytest.raises(ValueError, match="already used"):
+        rename_config(b.config_id, "c1", db_path)
+    assert rename_config(a.config_id, "C1", db_path) == "C1"
+    with pytest.raises(ValueError, match="not found"):
+        rename_config("does-not-exist", "C2", db_path)
+
+
+# Issue #56 tests.
+
+
+def example_bundle(config_id, script_code="print('hello')\n"):
+    return {
+        "config_id": config_id,
+        "config_hash": "",
+        "task_type": "inference",
+        "model_id": MISTRAL_ID,
+        "script_filename": f"inference_Mistral24B_{config_id[:8]}.py",
+        "script_code": script_code,
+        "requirements_txt": "torch>=2.4.0\n",
+        "config_json": "{}",
+        "slurm_script": None,
+        "script_sha256": hashlib.sha256(script_code.encode("utf-8")).hexdigest(),
+        "syntax_ok": True,
+        "syntax_error": None,
+        "parity_ok": True,
+        "parity_diffs": [],
+        "pitfall_issues": [],
+        "marker_issues": [],
+        "warnings": [],
+    }
+
+
+def test_init_db_adds_artifacts_table_and_name_column(db_path):
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        artifacts = {row[1] for row in conn.execute("PRAGMA table_info(artifacts)")}
+        configs = {row[1] for row in conn.execute("PRAGMA table_info(configs)")}
+    assert artifacts == {
+        "artifact_id", "config_id", "script_filename", "script_sha256",
+        "task_type", "created_at", "payload_json",
+    }
+    assert "name" in configs
+
+
+def test_same_script_downloaded_twice_keeps_one_artifact(db_path):
+    cfg = example_config()
+    insert_config(cfg, db_path)
+    bundle = example_bundle(cfg.config_id)
+
+    first_id = insert_artifact(bundle, db_path)
+    second_id = insert_artifact(bundle, db_path)
+
+    assert first_id == second_id
+    assert len(list_artifacts(cfg.config_id, db_path)) == 1
+    assert get_artifact(first_id, db_path)["payload"] == bundle
+    assert get_artifact("does-not-exist", db_path) is None
+
+
+def test_different_script_creates_second_artifact(db_path):
+    cfg = example_config()
+    insert_config(cfg, db_path)
+
+    insert_artifact(example_bundle(cfg.config_id), db_path)
+    insert_artifact(example_bundle(cfg.config_id, "print('changed')\n"), db_path)
+    assert len(list_artifacts(cfg.config_id, db_path)) == 2
+
+
+def test_artifact_requires_saved_config(db_path):
+    with pytest.raises(ValueError, match="not saved"):
+        insert_artifact(example_bundle("missing-config"), db_path)
+
+
+def test_find_artifact_by_sha(db_path):
+    cfg = example_config()
+    insert_config(cfg, db_path)
+    bundle = example_bundle(cfg.config_id)
+    insert_artifact(bundle, db_path)
+
+    found = find_artifact_by_sha(bundle["script_sha256"].upper(), db_path)
+    assert found["config_id"] == cfg.config_id
+    assert find_artifact_by_sha("0" * 64, db_path) is None
+
+
+def test_delete_config_removes_its_artifacts(db_path):
+    cfg = example_config()
+    insert_config(cfg, db_path)
+    artifact_id = insert_artifact(example_bundle(cfg.config_id), db_path)
+
+    delete_config(cfg.config_id, db_path)
+    assert get_artifact(artifact_id, db_path) is None
+    assert list_artifacts(cfg.config_id, db_path) == []
+
+
+def test_existing_database_gains_name_and_artifacts(db_path):
+    # A database from before names and artifacts existed.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """CREATE TABLE configs (
+                config_id TEXT PRIMARY KEY,
+                config_hash TEXT UNIQUE NOT NULL,
+                model_id TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                run_status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                created_by TEXT,
+                notes TEXT,
+                payload_json TEXT NOT NULL
+            )"""
+        )
+    init_db(db_path)
+    init_db(db_path)  # Running twice must not add the column again
+    cfg = example_config()
+    insert_config(cfg, db_path)
+    rename_config(cfg.config_id, "C1", db_path)
+    insert_artifact(example_bundle(cfg.config_id), db_path)
+    assert list_configs(db_path)[0]["name"] == "C1"
+    assert len(list_artifacts(cfg.config_id, db_path)) == 1

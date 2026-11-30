@@ -1,7 +1,42 @@
-"""SQLite storage for LLM configurations, parsed runs, and score reports.
+"""SQLite storage for LLM configurations, parsed runs, score reports, and script artifacts.
 
-Issue #10: configuration CRUD; Issue #36: runs and scores persistence.
-All public functions accept an optional ``db_path`` for test isolation.
+This module is the platform's single persistence layer. It is pure Python
+and has no UI imports, so it can be used and tested on its own.
+
+Tables:
+    configs   - Saved experiment configs. Each row stores the full
+                ConfigRecord as JSON plus searchable metadata (model,
+                task type, status, author, notes). Configs with identical
+                functional settings share a fingerprint and are rejected
+                as duplicates. An optional display name (e.g. "C1") can
+                be set for citing configs in papers; renaming never
+                changes the fingerprint.
+    runs      - Parsed SLURM/stdout logs. A log is identified by the
+                SHA-256 of its bytes, so uploading the same log for the
+                same config again reuses the existing run.
+    scores    - One evaluation report per run (accuracy, F1, empty and
+                invalid rates). Re-scoring replaces the old report.
+    artifacts - Script bundles saved when a user clicks Download: the
+                generated script, requirements.txt, config.json, and
+                check results. Downloading an identical script again
+                keeps a single row.
+
+Traceability:
+    Together the tables link score -> run -> artifact -> config, so any
+    result can be traced back to the exact script and settings that
+    produced it. find_artifact_by_sha() identifies which config produced
+    a script file by hashing its contents.
+
+Behaviour:
+    - init_db() creates missing tables and columns without touching
+      existing rows, so older databases upgrade automatically.
+    - Deleting a config also deletes its saved artifacts.
+    - Timestamps are stored as UTC ISO-8601 text so they sort correctly.
+
+Issue #10: configuration CRUD; Issue #36: runs and scores persistence;
+Issue #56: script artifacts and config display names.
+All public functions accept an optional ``db_path`` (or the
+LLM_CONFIG_DB_PATH environment variable) for test isolation.
 """
 
 import hashlib
@@ -86,6 +121,27 @@ def init_db(db_path: str | Path | None = None) -> None:
                 )
                 """
             )
+            # Issue #56: generated scripts, saved when the user downloads them.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    artifact_id TEXT PRIMARY KEY,
+                    config_id TEXT NOT NULL REFERENCES configs(config_id),
+                    script_filename TEXT NOT NULL,
+                    script_sha256 TEXT NOT NULL,
+                    task_type TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE (config_id, script_sha256)
+                )
+                """
+            )
+            # Display name such as "C1", kept out of payload_json.
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(configs)")
+            }
+            if "name" not in columns:
+                conn.execute("ALTER TABLE configs ADD COLUMN name TEXT")
 
 
 def find_by_hash(
@@ -153,7 +209,7 @@ def list_configs(db_path: str | Path | None = None) -> list[dict]:
         rows = conn.execute(
             """
             SELECT config_id, config_hash, model_id, task_type,
-                   run_status, created_at, created_by, notes
+                   run_status, created_at, created_by, notes, name
             FROM configs
             ORDER BY created_at DESC, config_id DESC
             """
@@ -176,10 +232,43 @@ def get_config(
     return ConfigRecord.model_validate_json(row[0])
 
 
+def rename_config(
+    config_id: str, name: str | None, db_path: str | Path | None = None
+) -> str | None:
+    """Set a display name such as "C1"; a blank name clears it.
+
+    The name is not part of payload_json, so renaming never changes the
+    fingerprint. Names are unique (case-insensitive) so they can be cited.
+    """
+    init_db(db_path)
+    clean = (name or "").strip() or None
+
+    with closing(sqlite3.connect(_database_path(db_path))) as conn, conn:
+        if conn.execute(
+            "SELECT 1 FROM configs WHERE config_id = ?", (config_id,)
+        ).fetchone() is None:
+            raise ValueError(f"Configuration not found: {config_id}")
+        if clean is not None:
+            taken = conn.execute(
+                "SELECT config_id FROM configs "
+                "WHERE lower(name) = lower(?) AND config_id != ?",
+                (clean, config_id),
+            ).fetchone()
+            if taken is not None:
+                raise ValueError(
+                    f'The name "{clean}" is already used by config {taken[0][:8]}'
+                )
+        conn.execute(
+            "UPDATE configs SET name = ? WHERE config_id = ?", (clean, config_id)
+        )
+    return clean
+
+
 def delete_config(config_id: str, db_path: str | Path | None = None) -> None:
     """Permanently remove a saved configuration by its ID."""
     init_db(db_path)
     with closing(sqlite3.connect(_database_path(db_path))) as conn, conn:
+        conn.execute("DELETE FROM artifacts WHERE config_id = ?", (config_id,))
         conn.execute("DELETE FROM configs WHERE config_id = ?", (config_id,))
 
 
@@ -350,3 +439,106 @@ def list_scores_for_config(
             (config_id,),
         ).fetchall()
     return [dict(row, report=json.loads(row["payload_json"])) for row in rows]
+
+
+# Issue #56: generated script bundles, saved on Download.
+
+def _decode_artifact(row: sqlite3.Row) -> dict:
+    """Expose row metadata along with a decoded GenerationResult as 'payload'."""
+    record = dict(row)
+    record["payload"] = json.loads(record["payload_json"])
+    return record
+
+
+def insert_artifact(result: dict, db_path: str | Path | None = None) -> str:
+    """Store one downloaded GenerationResult and return its ID.
+
+    The config must already be saved. Downloading the same script again for
+    the same config reuses the existing row.
+    """
+    init_db(db_path)
+    config_id = result["config_id"]
+    artifact_id = str(uuid4())
+
+    with closing(sqlite3.connect(_database_path(db_path))) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        with conn:
+            exists = conn.execute(
+                "SELECT 1 FROM configs WHERE config_id = ?", (config_id,)
+            ).fetchone()
+            if exists is None:
+                raise ValueError(
+                    f"Configuration not saved: {config_id}. "
+                    "Save the config before storing its generated script."
+                )
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, config_id, script_filename, script_sha256,
+                    task_type, created_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (config_id, script_sha256) DO NOTHING
+                """,
+                (
+                    artifact_id,
+                    config_id,
+                    result["script_filename"],
+                    result["script_sha256"],
+                    result["task_type"],
+                    _utc_now(),
+                    json.dumps(result),
+                ),
+            )
+            row = conn.execute(
+                "SELECT artifact_id FROM artifacts "
+                "WHERE config_id = ? AND script_sha256 = ?",
+                (config_id, result["script_sha256"]),
+            ).fetchone()
+    return row[0] if row is not None else artifact_id
+
+
+def get_artifact(
+    artifact_id: str, db_path: str | Path | None = None
+) -> dict | None:
+    """Return one stored artifact with its GenerationResult under 'payload'."""
+    init_db(db_path)
+    with closing(sqlite3.connect(_database_path(db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+    return _decode_artifact(row) if row is not None else None
+
+
+def list_artifacts(
+    config_id: str, db_path: str | Path | None = None
+) -> list[dict]:
+    """List the scripts downloaded for a config, newest first."""
+    init_db(db_path)
+    with closing(sqlite3.connect(_database_path(db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT * FROM artifacts WHERE config_id = ?
+            ORDER BY created_at DESC, artifact_id DESC
+            """,
+            (config_id,),
+        ).fetchall()
+    return [_decode_artifact(row) for row in rows]
+
+
+def find_artifact_by_sha(
+    script_sha256: str, db_path: str | Path | None = None
+) -> dict | None:
+    """Find which saved config produced a script, given the script's SHA-256."""
+    init_db(db_path)
+    with closing(sqlite3.connect(_database_path(db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT * FROM artifacts WHERE script_sha256 = ?
+            ORDER BY created_at DESC, artifact_id DESC LIMIT 1
+            """,
+            (script_sha256.lower(),),
+        ).fetchone()
+    return _decode_artifact(row) if row is not None else None

@@ -18,7 +18,7 @@ from typing import Any
 
 from app.codegen import ConfigValidationError, GenerationResult, generate_bundle
 from app.schemas import ConfigRecord, ValidationIssue
-from app.store import get_config, list_configs
+from app.store import get_config, insert_artifact, list_configs
 
 ACTIVE_FORM_SOURCE = "__active__"
 
@@ -393,7 +393,9 @@ class GeneratorPanel:
                 continue
             model_short = str(row.get("model_id") or "").split("/")[-1]
             task = str(row.get("task_type") or "")
-            options[cid] = f"{cid[:8]} · {model_short} ({task})"
+            name = str(row.get("name") or "").strip()
+            prefix = f"{name} · {cid[:8]}" if name else cid[:8]
+            options[cid] = f"{prefix} · {model_short} ({task})"
         return options
 
     def refresh_config_options(self) -> None:
@@ -595,7 +597,33 @@ class GeneratorPanel:
             result["script_code"].encode("utf-8"),
             result["script_filename"],
         )
+        self.save_downloaded_artifact(result)
         return True
+
+    def save_downloaded_artifact(self, result: GenerationResult) -> str | None:
+        """Record a downloaded bundle in SQLite; never blocks the download itself.
+
+        Only downloads are stored (not every Generate click), so the artifacts
+        table holds just the scripts that were actually taken to run.
+        """
+        try:
+            artifact_id = insert_artifact(dict(result), self._db_path)
+        except ValueError:
+            self._safe_notify(
+                "Script downloaded. Save this config to keep a record of the script.",
+                type="info",
+            )
+            return None
+        except Exception as exc:  # storage must not break the download
+            self._safe_notify(
+                f"Script downloaded, but not recorded: {exc}", type="warning"
+            )
+            return None
+        self._safe_notify(
+            f"Script downloaded and recorded (artifact {artifact_id[:8]}).",
+            type="positive",
+        )
+        return artifact_id
 
 
 def build_generator_panel(
