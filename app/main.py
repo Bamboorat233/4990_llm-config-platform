@@ -37,6 +37,7 @@ from app.store import (
     init_db,
     insert_config,
     list_configs,
+    rename_config,
 )
 from app.ui.console import build_console
 from app.ui.generator import build_generator_panel
@@ -1248,6 +1249,50 @@ class PlatformUI:
         ui.notify(f"Deleted config {config_id[:8]}", type="warning")
         self.refresh_saved_configs_list()
 
+    def rename_saved_config(self, config_id: str, name: str | None) -> bool:
+        """Set or clear a saved config's display name (e.g. "C1") and refresh."""
+        try:
+            stored = rename_config(config_id, name)
+        except ValueError as exc:
+            ui.notify(str(exc), type="negative")
+            return False
+        if stored:
+            ui.notify(f'Renamed config {config_id[:8]} to "{stored}"', type="positive")
+        else:
+            ui.notify(f"Cleared name of config {config_id[:8]}", type="info")
+        self.refresh_saved_configs_list()
+        return True
+
+    async def open_rename_dialog(self, config_id: str, current: str | None) -> None:
+        """Prompt for a new display name; blank clears it."""
+        with ui.dialog() as dialog, ui.card().props("flat").classes(
+            "p-5 gap-3 min-w-[320px] rounded-lg surface-card"
+        ):
+            ui.label("Rename configuration").classes("text-sm font-semibold")
+            ui.label(
+                f"Config {config_id[:8]} · a short label like C1 for citing "
+                "in papers. Leave blank to clear."
+            ).classes("text-xs text-secondary-token")
+            name_input = (
+                ui.input("Name", value=current or "")
+                .props("outlined dense autofocus maxlength=64")
+                .classes("w-full")
+            )
+            name_input.on("keydown.enter", lambda: dialog.submit(name_input.value))
+            with ui.row().classes("w-full justify-end gap-2 pt-2"):
+                ui.button("Cancel", on_click=lambda: dialog.submit(None)).props(
+                    "flat dense no-caps"
+                )
+                ui.button(
+                    "Save",
+                    icon="check",
+                    on_click=lambda: dialog.submit(name_input.value),
+                ).props("unelevated dense no-caps color=primary")
+        result = await dialog
+        dialog.delete()
+        if result is not None:
+            self.rename_saved_config(config_id, result)
+
     async def confirm_delete(self, config_id: str) -> None:
         """Ask for confirmation before deleting a saved config."""
         if self.delete_dialog is None:
@@ -1302,15 +1347,30 @@ class PlatformUI:
                     with ui.row().classes(
                         "w-full items-center justify-between no-wrap"
                     ):
+                        model_name = SHORT_MODEL_NAMES.get(
+                            item["model_id"], item["model_id"]
+                        )
+                        config_name = (item.get("name") or "").strip()
                         with ui.row().classes("items-center gap-1.5 no-wrap min-w-0"):
-                            ui.label(
-                                SHORT_MODEL_NAMES.get(
-                                    item["model_id"], item["model_id"]
+                            if config_name:
+                                ui.label(config_name).classes(
+                                    "font-semibold text-xs truncate"
+                                ).tooltip(model_name)
+                            else:
+                                ui.label(model_name).classes(
+                                    f"font-semibold text-xs {model_color_cls}"
                                 )
-                            ).classes(f"font-semibold text-xs {model_color_cls}")
                             if is_active:
                                 ui.label("Active").classes("info-tag tag-info")
                         with ui.row().classes("items-center gap-0.5 no-wrap"):
+                            ui.button(
+                                icon="edit",
+                                on_click=lambda _, c=cid, n=config_name: (
+                                    self.open_rename_dialog(c, n)
+                                ),
+                            ).props(
+                                "flat round dense size=sm color=secondary"
+                            ).tooltip("Rename")
                             ui.button(
                                 icon="file_open",
                                 on_click=lambda _, c=cid: self.load_saved_config(c),
@@ -1334,8 +1394,17 @@ class PlatformUI:
                     with ui.row().classes(
                         "w-full items-center justify-between text-[11px] text-secondary-token no-wrap"
                     ):
-                        ui.label(cid[:8])
-                        ui.label(created_at)
+                        task_label = "Fine-Tune" if task == "fine_tune" else "Inference"
+                        with ui.row().classes("items-center gap-1 no-wrap min-w-0"):
+                            ui.label(
+                                f"{cid[:8]} · {model_name} ·"
+                                if config_name
+                                else f"{cid[:8]} ·"
+                            ).classes("truncate")
+                            ui.label(task_label).classes(
+                                f"font-semibold {model_color_cls}"
+                            )
+                        ui.label(created_at).classes("shrink-0")
                     if item.get("created_by") or item.get("notes"):
                         ui.label(
                             " · ".join(

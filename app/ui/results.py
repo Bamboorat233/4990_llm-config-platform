@@ -1550,7 +1550,9 @@ class ResultsPanel:
                 continue
             model_short = str(row.get("model_id") or "").split("/")[-1]
             task = str(row.get("task_type") or "")
-            options[cid] = f"{cid[:8]} · {model_short} ({task})"
+            name = str(row.get("name") or "").strip()
+            prefix = f"{name} · {cid[:8]}" if name else cid[:8]
+            options[cid] = f"{prefix} · {model_short} ({task})"
         return options
 
     @property
