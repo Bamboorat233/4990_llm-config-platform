@@ -1,6 +1,22 @@
 # LLM Fact-Checking Configuration Platform
 
+<p align="center">
+  <img src="./img/fyr.png" alt="LLM Fact-Checking Configuration Platform Logo" width="160">
+</p>
+
+> COMP-4990 · University of Windsor
+
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![NiceGUI](https://img.shields.io/badge/NiceGUI-UI-5898D4?logo=python&logoColor=white)
+![Pydantic](https://img.shields.io/badge/Pydantic-v2-E92063?logo=pydantic&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-Local%20DB-003B57?logo=sqlite&logoColor=white)
+![Pytest](https://img.shields.io/badge/pytest-automated%20tests-0A9EDC?logo=pytest&logoColor=white)
+
 A Python-based platform for configuring, validating, storing, generating, parsing, and scoring reproducible fact-checking experiments using large language models (LLMs).
+
+---
+
+[![Configuration Workbench](./img/image1.png)](./img/image1.png)
 
 ## 1. Overview
 
@@ -32,10 +48,10 @@ Since the platform does not run jobs itself, M3.0 is verified with existing logs
 
 ### Supported models
 
-| Model | Model identifier | Script tag |
-| --- | --- | --- |
-| Mistral Small 24B Instruct | `mistralai/Mistral-Small-24B-Instruct-2501` | `Mistral24B` |
-| DeepSeek R1 Distill Qwen 32B | `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B` | `DeepSeek32B` |
+| Model                        | Model identifier                            | Script tag    |
+| ---------------------------- | ------------------------------------------- | ------------- |
+| Mistral Small 24B Instruct   | `mistralai/Mistral-Small-24B-Instruct-2501` | `Mistral24B`  |
+| DeepSeek R1 Distill Qwen 32B | `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B`  | `DeepSeek32B` |
 
 **Supported tasks:** `fine_tune` and `inference`.
 
@@ -131,24 +147,24 @@ All of `app/codegen/` is pure Python and never imports NiceGUI. The single entry
 - **Template style:** each script embeds the full configuration as a top-level `CONFIG = {...}` literal (no string concatenation of parameters) and exposes a small set of `argparse` overrides for cluster paths, for example `--modelId`, `--trainDataFile` / `--evalDataFile` / `--testDataFile`, `--outputDir`, `--saveModelDir` (fine-tune) and `--temperature` (inference). Component h `**kwargs` are passed through to the matching library call.
 - **Dependency generator (`app/codegen/deps_gen.py`):** Builds a `requirements.txt` for the script. Core libraries are always included; `trl` + `peft` are added for fine-tuning (and `peft` for inference with an adapter), `bitsandbytes` only for 4/8-bit quantisation or an 8-bit optimiser, `mistral-common` only for Mistral, and `flash-attn` only when `flash_attention_2` is selected.
 - **Verifier (`app/codegen/verify.py`):** Every generated script goes through five checks:
-  | Check | What it confirms |
-  | --- | --- |
-  | `check_syntax` | The script parses with `ast.parse` and compiles. |
-  | `check_parameter_parity` | The embedded `CONFIG` and library call-site kwargs match the saved config exactly. |
-  | `check_reference_parity` | Each section matches the reference scripts' baseline (`tests/fixtures/reference_sections.json`). |
-  | `check_known_pitfalls` | None of the six reference-script defects (section 8) reappear. |
-  | `check_parser_compatibility` | The filename maps to the right family and every phase marker the log parser needs is printed. |
+  | Check                        | What it confirms                                                                                 |
+  | ---------------------------- | ------------------------------------------------------------------------------------------------ |
+  | `check_syntax`               | The script parses with `ast.parse` and compiles.                                                 |
+  | `check_parameter_parity`     | The embedded `CONFIG` and library call-site kwargs match the saved config exactly.               |
+  | `check_reference_parity`     | Each section matches the reference scripts' baseline (`tests/fixtures/reference_sections.json`). |
+  | `check_known_pitfalls`       | None of the six reference-script defects (section 8) reappear.                                   |
+  | `check_parser_compatibility` | The filename maps to the right family and every phase marker the log parser needs is printed.    |
 
 ### Storage (`app/store.py`)
 
 SQLite database at `data/platform.db` (overridable via `LLM_CONFIG_DB_PATH` or `db_path`). `init_db()` creates missing tables and columns without touching existing rows, so older databases upgrade automatically.
 
-| Table | Contents |
-| --- | --- |
-| `configs` | Full `ConfigRecord` JSON plus model, task type, status, and an optional display name. Identical functional settings share a fingerprint and are rejected as duplicates; renaming never changes the fingerprint. |
-| `runs` | Parsed logs. Linking the same log bytes (SHA-256) to the same config reuses one `run_id`. |
-| `scores` | One score report per run; re-scoring upserts a single row. |
-| `artifacts` | Generated bundles (script, `requirements.txt`, `config.json`, check results), recorded when the user clicks **Download .py**. Downloading an identical script again keeps a single row. |
+| Table       | Contents                                                                                                                                                                                                        |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `configs`   | Full `ConfigRecord` JSON plus model, task type, status, and an optional display name. Identical functional settings share a fingerprint and are rejected as duplicates; renaming never changes the fingerprint. |
+| `runs`      | Parsed logs. Linking the same log bytes (SHA-256) to the same config reuses one `run_id`.                                                                                                                       |
+| `scores`    | One score report per run; re-scoring upserts a single row.                                                                                                                                                      |
+| `artifacts` | Generated bundles (script, `requirements.txt`, `config.json`, check results), recorded when the user clicks **Download .py**. Downloading an identical script again keeps a single row.                         |
 
 The tables link score -> run -> artifact -> config, so a result can be traced back to the script and settings that produced it. `find_artifact_by_sha()` identifies which config produced a given script file by hashing its contents. Deleting a config also deletes its artifacts.
 
@@ -156,13 +172,15 @@ The tables link score -> run -> artifact -> config, so a result can be traced ba
 
 The side panel has five tabs:
 
-| Tab | Purpose |
-| --- | --- |
+| Tab                   | Purpose                                                                                |
+| --------------------- | -------------------------------------------------------------------------------------- |
 | **Validation & JSON** | Live validation issues (click to jump to the field), full config JSON, save and reset. |
-| **Prompt Preview** | The rendered chat prompt as the model will see it. |
-| **Script Export** | Generate, verify, copy, and download scripts (M2.5). |
-| **Run Results** | Log parsing, scoring dashboard, and persistence (M1.5 - M2.0). |
-| **HPC Terminal** | Placeholder for remote execution; not yet functional (see section 10). |
+| **Prompt Preview**    | The rendered chat prompt as the model will see it.                                     |
+| **Script Export**     | Generate, verify, copy, and download scripts (M2.5).                                   |
+| **Run Results**       | Log parsing, scoring dashboard, and persistence (M1.5 - M2.0).                         |
+| **HPC Terminal**      | Placeholder for remote execution; not yet functional (see section 10).                 |
+
+[![Prompt Preview](./img/image2.png)](./img/image2.png)
 
 ### Script Export Panel (M2.5)
 
@@ -173,6 +191,8 @@ The **Script Export** tab (`app/ui/generator.py`):
 3. **Verification badges:** Syntax OK, Parameter Parity (0 diffs), 6/6 Pitfalls Fixed, and Parser-Compatible. Failure details appear under any red badge. The script's SHA-256 is shown next to them.
 4. **Code viewer:** tabs for the Python script, `requirements.txt`, and `config.json`; **Copy** copies the active tab.
 5. **Download .py:** downloads the script and records the bundle in the `artifacts` table. Generating from an unsaved form still downloads, but the platform asks you to save the config so the script can be traced.
+
+[![Script Export Panel](./img/image3.png)](./img/image3.png)
 
 ### Run Results Panel (M1.5 & M2.0 Dashboard)
 
@@ -188,29 +208,31 @@ The **Run Results** tab (`app/ui/results.py`) provides end-to-end log inspection
 5. **Verdict Review Table (M2.0):** Paginated table (`Index`, `Gold`, `Raw`, `Parsed`, `Kind`) with an **Anomalies only** toggle to isolate non-exact or mismatched predictions.
 6. **Persistence & Export:** **Save Run & Score** writes the parsed run and score report to SQLite (`runs` + `scores`), and **Export Markdown** opens/downloads the report from `render_report_markdown()`.
 
+[![Run Results Summary](./img/image4.png)](./img/image4.png)
+
 ## 6. Sample Log Catalogue
 
 Trimmed CRLF-preserved excerpts (< 200 KB each) of the 15 confirmed cluster logs plus 1 synthetic terminated fine-tune log are stored in `tests/fixtures/logs/` alongside the test oracle `tests/fixtures/logs/expected.json`. Full raw logs are never committed to the repository.
 
-| Log | Fixture File | Family | Status | First Failed Phase | Notes |
-| --- | --- | --- | --- | --- | --- |
-| 01 | `s01_inference_error.log` | `inference` | `error` | `setup` | `TypeError` on `fix_mistral_regex` |
-| 02 | `s02_inference_success.log` | `inference` | `success` | - | Special tokens intact (`False</s>`, recovered) |
-| 03 | `s03_inference_success.log` | `inference` | `success` | - | Clean `banner` output, exact verdicts |
-| 04 | `s04_inference_success.log` | `inference` | `success` | - | DeepSeek `<think>` layout + dual script tables |
-| 05 | `s05_inference_error.log` | `inference` | `error` | `generation` | `IndexError` during generation |
-| 06 | `s06_inference_error.log` | `inference` | `error` | `generation` | `torch.OutOfMemoryError` |
-| 07 | `s07_inference_success.log` | `inference` | `success` | - | Zero-shot `table_only` layout (final table) |
-| 08 | `s08_fine_tune_error.log` | `fine_tune` | `error` | `setup` | `bitsandbytes` CUDA binary not found |
-| 09 | `s09_fine_tune_error.log` | `fine_tune` | `error` | `setup` | `ModuleNotFoundError`, `srun: error` |
-| 10 | `s10_fine_tune_error.log` | `fine_tune` | `error` | `fine_tuning` | Fine-tuning OOM (step 62 / 9,936) |
-| 11 | `s11_fine_tune_error.log` | `fine_tune` | `error` | `setup` | `bitsandbytes` CUDA binary not found |
-| 12 | `s12_fine_tune_success_warning.log` | `fine_tune` | `success` | `model_saving` | Core fine-tuning + checkpoints succeeded; warning on final save |
-| 13 | `s13_checkpoint_export_success.log` | `checkpoint_export` | `success` | - | Model export from checkpoint |
-| 14 | `s14_inference_error.log` | `inference` | `error` | `data_preparation` | Syntax mistake before generation |
-| 15 | `s15_inference_terminated.log` | `inference` | `terminated` | `generation` | SLURM time limit (~2,480 / 2,495 records) |
-| 16 | *(excluded)* | `ignored` | - | - | Abandoned `Supports` / `Refutes` experiment |
-| Synthetic | `synthetic_fine_tune_terminated.log` | `fine_tune` | `terminated` | `fine_tuning` | Covers mid-training SLURM time-limit termination |
+| Log       | Fixture File                         | Family              | Status       | First Failed Phase | Notes                                                           |
+| --------- | ------------------------------------ | ------------------- | ------------ | ------------------ | --------------------------------------------------------------- |
+| 01        | `s01_inference_error.log`            | `inference`         | `error`      | `setup`            | `TypeError` on `fix_mistral_regex`                              |
+| 02        | `s02_inference_success.log`          | `inference`         | `success`    | -                  | Special tokens intact (`False</s>`, recovered)                  |
+| 03        | `s03_inference_success.log`          | `inference`         | `success`    | -                  | Clean `banner` output, exact verdicts                           |
+| 04        | `s04_inference_success.log`          | `inference`         | `success`    | -                  | DeepSeek `<think>` layout + dual script tables                  |
+| 05        | `s05_inference_error.log`            | `inference`         | `error`      | `generation`       | `IndexError` during generation                                  |
+| 06        | `s06_inference_error.log`            | `inference`         | `error`      | `generation`       | `torch.OutOfMemoryError`                                        |
+| 07        | `s07_inference_success.log`          | `inference`         | `success`    | -                  | Zero-shot `table_only` layout (final table)                     |
+| 08        | `s08_fine_tune_error.log`            | `fine_tune`         | `error`      | `setup`            | `bitsandbytes` CUDA binary not found                            |
+| 09        | `s09_fine_tune_error.log`            | `fine_tune`         | `error`      | `setup`            | `ModuleNotFoundError`, `srun: error`                            |
+| 10        | `s10_fine_tune_error.log`            | `fine_tune`         | `error`      | `fine_tuning`      | Fine-tuning OOM (step 62 / 9,936)                               |
+| 11        | `s11_fine_tune_error.log`            | `fine_tune`         | `error`      | `setup`            | `bitsandbytes` CUDA binary not found                            |
+| 12        | `s12_fine_tune_success_warning.log`  | `fine_tune`         | `success`    | `model_saving`     | Core fine-tuning + checkpoints succeeded; warning on final save |
+| 13        | `s13_checkpoint_export_success.log`  | `checkpoint_export` | `success`    | -                  | Model export from checkpoint                                    |
+| 14        | `s14_inference_error.log`            | `inference`         | `error`      | `data_preparation` | Syntax mistake before generation                                |
+| 15        | `s15_inference_terminated.log`       | `inference`         | `terminated` | `generation`       | SLURM time limit (~2,480 / 2,495 records)                       |
+| 16        | *(excluded)*                         | `ignored`           | -            | -                  | Abandoned `Supports` / `Refutes` experiment                     |
+| Synthetic | `synthetic_fine_tune_terminated.log` | `fine_tune`         | `terminated` | `fine_tuning`      | Covers mid-training SLURM time-limit termination                |
 
 ## 7. Testing
 
@@ -233,41 +255,41 @@ Key acceptance suites:
 
 The project specifications identify six issues in the original experiment scripts. Generated scripts fix all six, and `check_known_pitfalls()` re-checks every script before download (the "6/6 Pitfalls Fixed" badge).
 
-| # | Identified issue | Correction in generated scripts | Status |
-| --- | --- | --- | --- |
-| 1 | Conditional-expression precedence can omit part of a question when no evidence is available. | Prompt expressions are grouped explicitly and an empty `top_k_doc` falls back to the missing-answer placeholder, keeping the question. | Fixed |
-| 2 | The Mistral inference script uses an invalid padding token (`<myPadToken>`). | Real tokens only: Mistral `<pad>` or `</s>`; DeepSeek keeps its EOS token. | Fixed |
-| 3 | `fix_mistral_regex` is assigned after tokenizer creation. | Passed to `from_pretrained()` for Mistral (backed by Log 01). | Fixed |
-| 4 | Training and evaluation scripts use inconsistent assistant/verdict prefixes. | The same stored assistant prompt and verdict marker are used for train and eval. | Fixed |
-| 5 | Dataset and output paths are hard-coded. | All paths come from `CONFIG`, with CLI overrides for cluster paths. | Fixed |
-| 6 | The training script does not explicitly set a random seed. | `d.sft.seed` (default `42`) seeds Python, NumPy, PyTorch, and Transformers. | Fixed |
+| #   | Identified issue                                                                             | Correction in generated scripts                                                                                                        | Status |
+| --- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| 1   | Conditional-expression precedence can omit part of a question when no evidence is available. | Prompt expressions are grouped explicitly and an empty `top_k_doc` falls back to the missing-answer placeholder, keeping the question. | Fixed  |
+| 2   | The Mistral inference script uses an invalid padding token (`<myPadToken>`).                 | Real tokens only: Mistral `<pad>` or `</s>`; DeepSeek keeps its EOS token.                                                             | Fixed  |
+| 3   | `fix_mistral_regex` is assigned after tokenizer creation.                                    | Passed to `from_pretrained()` for Mistral (backed by Log 01).                                                                          | Fixed  |
+| 4   | Training and evaluation scripts use inconsistent assistant/verdict prefixes.                 | The same stored assistant prompt and verdict marker are used for train and eval.                                                       | Fixed  |
+| 5   | Dataset and output paths are hard-coded.                                                     | All paths come from `CONFIG`, with CLI overrides for cluster paths.                                                                    | Fixed  |
+| 6   | The training script does not explicitly set a random seed.                                   | `d.sft.seed` (default `42`) seeds Python, NumPy, PyTorch, and Transformers.                                                            | Fixed  |
 
 ## 9. Interface Contracts
 
 The modules talk to each other through the typed contracts in [`specs/interfaces.md`](specs/interfaces.md):
 
-| § | Contract | Producer |
-| --- | --- | --- |
-| 1 | Field paths (`a.dtype`, `d.sft.seed`, ...) | shared |
-| 2 | `defaults_for(model_id, task_type)` | `app/registry.py` |
-| 3 | `ValidationIssue` | `app/validation.py` |
-| 4 | `ParseResult` | `app/parsing/` |
-| 5 | `ScoreReport` | `app/scoring.py` |
-| 6 | `GenerationResult` | `app/codegen/` |
-| 7 | `ComparisonReport` | `app/compare.py` (M3.0, in progress) |
+| §   | Contract                                   | Producer                             |
+| --- | ------------------------------------------ | ------------------------------------ |
+| 1   | Field paths (`a.dtype`, `d.sft.seed`, ...) | shared                               |
+| 2   | `defaults_for(model_id, task_type)`        | `app/registry.py`                    |
+| 3   | `ValidationIssue`                          | `app/validation.py`                  |
+| 4   | `ParseResult`                              | `app/parsing/`                       |
+| 5   | `ScoreReport`                              | `app/scoring.py`                     |
+| 6   | `GenerationResult`                         | `app/codegen/`                       |
+| 7   | `ComparisonReport`                         | `app/compare.py` (M3.0, in progress) |
 
 ## 10. M3.0 Status and Remaining Work
 
 M3.0 is due Dec 5, 2026. Current state:
 
-| Item | Status |
-| --- | --- |
-| Config -> generated script -> download, with artifact record | Done |
-| Uploaded log -> parser -> score -> UI, linked to its config | Done |
-| SLURM launcher generation (`include_slurm`, `slurm_script`) | Planned (issue #63); currently always `None` |
-| Multi-config comparison (`app/compare.py`, contract §7) | Contract defined; implementation in progress |
-| Remote execution from the UI (HPC Terminal tab) | Placeholder only. Execution stays offline on Fir (see "Cluster execution on Fir" in section 1). |
-| M3.0 closed-loop acceptance tests | Second half of `tests/test_m3_checklist.py`, to follow the comparison module |
+| Item                                                         | Status                                                                                          |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| Config -> generated script -> download, with artifact record | Done                                                                                            |
+| Uploaded log -> parser -> score -> UI, linked to its config  | Done                                                                                            |
+| SLURM launcher generation (`include_slurm`, `slurm_script`)  | Planned (issue #63); currently always `None`                                                    |
+| Multi-config comparison (`app/compare.py`, contract §7)      | Contract defined; implementation in progress                                                    |
+| Remote execution from the UI (HPC Terminal tab)              | Placeholder only. Execution stays offline on Fir (see "Cluster execution on Fir" in section 1). |
+| M3.0 closed-loop acceptance tests                            | Second half of `tests/test_m3_checklist.py`, to follow the comparison module                    |
 
 ## 11. Project Documentation
 
