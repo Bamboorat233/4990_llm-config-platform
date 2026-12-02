@@ -16,7 +16,9 @@ A Python-based platform for configuring, validating, storing, generating, parsin
 
 ---
 
-[![Configuration Workbench](./img/image1.png)](./img/image1.png)
+<video src="./img/demo.mp4" controls width="100%">
+  <a href="./img/demo.mp4">Watch Platform Demo (demo.mp4)</a>
+</video>
 
 ## 1. Overview
 
