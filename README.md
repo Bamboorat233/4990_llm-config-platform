@@ -16,9 +16,7 @@ A Python-based platform for configuring, validating, storing, generating, parsin
 
 ---
 
-<video src="./img/demo.mp4" controls width="100%">
-  <a href="./img/demo.mp4">Watch Platform Demo (demo.mp4)</a>
-</video>
+![Platform Demo](./img/demo.gif)
 
 ## 1. Overview
 
