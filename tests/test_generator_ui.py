@@ -15,9 +15,11 @@ Covers:
 from __future__ import annotations
 
 import ast
+import io
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,9 +31,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.codegen import GenerationResult  # noqa: E402
+from app.codegen.slurm_gen import build_slurm_filename  # noqa: E402
 from app.registry import DEEPSEEK_ID, MISTRAL_ID, defaults_for  # noqa: E402
 from app.schemas import ConfigRecord  # noqa: E402
-from app.store import insert_config  # noqa: E402
+from app.store import insert_config, list_artifacts  # noqa: E402
 from app.ui.generator import (  # noqa: E402
     ACTIVE_FORM_SOURCE,
     build_generator_panel,
@@ -91,6 +94,9 @@ def test_evaluate_generation_all_four_defaults(
     assert result["marker_issues"] == []
 
     ast.parse(result["script_code"], filename=result["script_filename"])
+    assert result["slurm_script"] is not None
+    assert result["slurm_script"].startswith("#!/bin/bash")
+    assert result["script_filename"] in result["slurm_script"]
     assert "torch>=" in result["requirements_txt"]
     assert "transformers>=" in result["requirements_txt"]
     parsed_cfg = json.loads(result["config_json"])
@@ -242,13 +248,17 @@ def test_nicegui_generator_panel_mount_and_interactions(
             == panel.current_result["requirements_txt"]
         )
         assert panel.config_json_view.content == panel.current_result["config_json"]
+        assert panel.slurm_code_view.content == panel.current_result["slurm_script"]
 
-        # Tab switching + Copy + Download
+        # Tab switching + Copy + Download (.py and .zip) + Save Artifact
         panel.code_tabs.value = "requirements"
         assert panel.get_active_tab_text() == panel.current_result["requirements_txt"]
         assert panel.copy_active_code() == panel.current_result["requirements_txt"]
         panel.code_tabs.value = "config"
         assert panel.get_active_tab_text() == panel.current_result["config_json"]
+        panel.code_tabs.value = "slurm"
+        assert panel.get_active_tab_text() == panel.current_result["slurm_script"]
+        assert panel.copy_active_code() == panel.current_result["slurm_script"]
         panel.code_tabs.value = "script"
         assert panel.download_script() is True
         assert downloaded[-1] == (
@@ -256,13 +266,44 @@ def test_nicegui_generator_panel_mount_and_interactions(
             panel.current_result["script_filename"],
         )
 
-        # Switch to saved DeepSeek inference config
+        # Unsaved active form: Save Artifact handles gracefully without crashing
+        assert panel.save_artifact() is None
+        assert panel.artifact_badge_label.text == "Config not saved yet"
+
+        # ZIP bundle download contains .py, requirements.txt, config.json, and .sh
+        assert panel.download_bundle_zip() is True
+        zip_bytes, zip_name = downloaded[-1]
+        assert zip_name is not None and zip_name.endswith(".zip")
+        expected_sh = build_slurm_filename(
+            panel.current_result["task_type"],
+            panel.current_result["config_id"],
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+            names = set(zf.namelist())
+            assert names == {
+                panel.current_result["script_filename"],
+                "requirements.txt",
+                "config.json",
+                expected_sh,
+            }
+            assert zf.read(expected_sh).decode("utf-8") == panel.current_result["slurm_script"]
+
+        # Switch to saved DeepSeek inference config & Save Artifact to SQLite
         state_saved = panel.select_source(saved_cfg.config_id)
         assert state_saved.blocked is False
         assert state_saved.result is not None
         expected_prefix = f"inference_DeepSeek32B_{saved_cfg.config_id[:8]}"
         assert state_saved.result["script_filename"].startswith(expected_prefix)
         assert panel.filename_label.text == state_saved.result["script_filename"]
+
+        artifact_id = panel.save_artifact()
+        assert artifact_id is not None
+        stored_artifacts = list_artifacts(saved_cfg.config_id, db_path)
+        assert len(stored_artifacts) == 1
+        assert stored_artifacts[0]["artifact_id"] == artifact_id
+        assert stored_artifacts[0]["script_sha256"] == state_saved.result["script_sha256"]
+        assert stored_artifacts[0]["payload"]["slurm_script"] == state_saved.result["slurm_script"]
+        assert panel.artifact_badge_label.text == "Saved (1 artifact)"
 
         # Switch back to Active Form after making it invalid -> error banner blocks generation
         active_cfg.p.system_prompt = ""
@@ -273,6 +314,8 @@ def test_nicegui_generator_panel_mount_and_interactions(
         assert panel.result_section.visible is False
         assert panel.copy_button.enabled is False
         assert panel.download_button.enabled is False
+        assert panel.download_zip_button.enabled is False
+        assert panel.save_artifact_button.enabled is False
         error_texts = _collect_ui_texts(panel.error_list_container)
         assert any("p.system_prompt" in t for t in error_texts)
         assert any("h.generate.bogus" in t for t in error_texts)

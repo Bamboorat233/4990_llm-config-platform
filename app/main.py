@@ -41,6 +41,7 @@ from app.store import (
     rename_config,
     set_parent_config,
 )
+from app.ui.compare import build_compare_panel
 from app.ui.console import build_console
 from app.ui.generator import build_generator_panel
 from app.ui.kwargs_panel import KwargsSubPanel, validate_kwargs_section
@@ -663,6 +664,7 @@ class PlatformUI:
         self.prompt_preview: Any = None
         self.generator_panel: Any = None
         self.results_panel: Any = None
+        self.compare_panel: Any = None
         self.delete_dialog: Any = None
         self.delete_dialog_label: Any = None
 
@@ -1463,6 +1465,8 @@ class PlatformUI:
             self.results_panel.refresh_config_options()
         if self.generator_panel is not None:
             self.generator_panel.refresh_config_options()
+        if self.compare_panel is not None:
+            self.compare_panel.refresh()
 
         with self.saved_configs_container:
             if not configs:
@@ -2024,10 +2028,20 @@ def _build_side_panel(platform: PlatformUI) -> None:
             ui.tab("results", label="Run Results", icon="assessment").classes(
                 "text-xs font-medium"
             )
+            ui.tab("compare", label="Compare", icon="compare_arrows").classes(
+                "text-xs font-medium"
+            )
             ui.tab("terminal", label="HPC Terminal", icon="terminal").classes(
                 "text-xs font-medium"
             )
         platform.side_tabs = side_tabs
+
+        def _on_side_tab_changed(e: Any) -> None:
+            active_tab = e.value if hasattr(e, "value") else side_tabs.value
+            if active_tab == "compare" and platform.compare_panel is not None:
+                platform.compare_panel.refresh()
+
+        side_tabs.on_value_change(_on_side_tab_changed)
 
         with (
             ui.tab_panels(side_tabs, value="json")
@@ -2061,6 +2075,12 @@ def _build_side_panel(platform: PlatformUI) -> None:
 
             with ui.tab_panel("results").classes("p-4"):
                 platform.results_panel = build_results_panel(
+                    container=ui.column().classes("w-full"),
+                    list_configs_fn=list_configs,
+                )
+
+            with ui.tab_panel("compare").classes("p-4"):
+                platform.compare_panel = build_compare_panel(
                     container=ui.column().classes("w-full"),
                     list_configs_fn=list_configs,
                 )

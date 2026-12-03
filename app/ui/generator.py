@@ -16,9 +16,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.codegen import ConfigValidationError, GenerationResult, generate_bundle
+from app.codegen import (
+    ConfigValidationError,
+    GenerationResult,
+    generate_bundle,
+    package_bundle_zip,
+)
+from app.codegen.slurm_gen import build_slurm_filename
 from app.schemas import ConfigRecord, ValidationIssue
-from app.store import get_config, get_parent_config_id, insert_artifact, list_configs
+from app.store import (
+    get_config,
+    get_parent_config_id,
+    insert_artifact,
+    list_artifacts,
+    list_configs,
+)
 
 ACTIVE_FORM_SOURCE = "__active__"
 
@@ -124,6 +136,7 @@ def build_verification_badges(
 def evaluate_generation(
     cfg: ConfigRecord,
     *,
+    include_slurm: bool = True,
     parent_cfg: ConfigRecord | None = None,
     source_label: str = "",
 ) -> GeneratorStateView:
@@ -134,7 +147,9 @@ def evaluate_generation(
     Non-blocking warnings are preserved in ``warnings``.
     """
     try:
-        result = generate_bundle(cfg, parent_cfg=parent_cfg)
+        result = generate_bundle(
+            cfg, include_slurm=include_slurm, parent_cfg=parent_cfg
+        )
     except ConfigValidationError as exc:
         return GeneratorStateView(
             blocked=True,
@@ -171,6 +186,8 @@ class GeneratorPanel:
         list_configs_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         get_config_fn: Callable[[str], ConfigRecord | None] | None = None,
         get_parent_config_id_fn: Callable[[str], str | None] | None = None,
+        insert_artifact_fn: Callable[[dict[str, Any]], str] | None = None,
+        list_artifacts_fn: Callable[[str], list[dict[str, Any]]] | None = None,
         db_path: str | Path | None = None,
     ) -> None:
         from nicegui import ui
@@ -195,6 +212,16 @@ class GeneratorPanel:
             self._get_parent_config_id_fn = get_parent_config_id_fn
         else:
             self._get_parent_config_id_fn = lambda cid: get_parent_config_id(cid, db_path)
+
+        if insert_artifact_fn is not None:
+            self._insert_artifact_fn = insert_artifact_fn
+        else:
+            self._insert_artifact_fn = lambda res: insert_artifact(res, db_path)
+
+        if list_artifacts_fn is not None:
+            self._list_artifacts_fn = list_artifacts_fn
+        else:
+            self._list_artifacts_fn = lambda cid: list_artifacts(cid, db_path)
 
         self.selected_source: str = (
             ACTIVE_FORM_SOURCE if self._active_config_fn is not None else ""
@@ -238,7 +265,7 @@ class GeneratorPanel:
                                 .classes("w-full")
                             )
 
-                        with ui.row().classes("items-center gap-2 no-wrap shrink-0"):
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
                             self.generate_button = (
                                 ui.button(
                                     "Generate",
@@ -262,6 +289,24 @@ class GeneratorPanel:
                                     "Download .py",
                                     icon="download",
                                     on_click=self.download_script,
+                                )
+                                .props("outlined dense no-caps size=sm color=primary")
+                                .classes("px-2.5 text-xs font-medium")
+                            )
+                            self.download_zip_button = (
+                                ui.button(
+                                    "Download Bundle (.zip)",
+                                    icon="archive",
+                                    on_click=self.download_bundle_zip,
+                                )
+                                .props("outlined dense no-caps size=sm color=primary")
+                                .classes("px-2.5 text-xs font-medium")
+                            )
+                            self.save_artifact_button = (
+                                ui.button(
+                                    "Save Artifact",
+                                    icon="bookmark_add",
+                                    on_click=self.save_artifact,
                                 )
                                 .props("outlined dense no-caps size=sm color=primary")
                                 .classes("px-2.5 text-xs font-medium")
@@ -319,6 +364,19 @@ class GeneratorPanel:
                             "w-full gap-1"
                         )
                         self.badge_details_container.set_visibility(False)
+                        with ui.row().classes(
+                            "w-full items-center justify-between gap-2 pt-2 divider-t flex-wrap"
+                        ):
+                            self.artifact_badge_label = ui.label(
+                                "No saved artifacts yet"
+                            ).classes("info-tag tag-neutral text-xs")
+                            self.artifact_status_label = ui.label("").classes(
+                                "mono text-[11px] text-secondary-token"
+                            )
+                        self.artifact_history_container = ui.column().classes(
+                            "w-full gap-1"
+                        )
+                        self.artifact_history_container.set_visibility(False)
 
                     # 3b. Code Viewer Tabs
                     with ui.column().classes(
@@ -344,6 +402,11 @@ class GeneratorPanel:
                             ui.tab(
                                 "config", label="config.json", icon="data_object"
                             ).classes("text-xs font-medium")
+                            ui.tab(
+                                "slurm",
+                                label="SLURM Launcher (.sh)",
+                                icon="terminal",
+                            ).classes("text-xs font-medium")
 
                         with (
                             ui.tab_panels(self.code_tabs, value="script")
@@ -367,6 +430,15 @@ class GeneratorPanel:
                                     "", language="json"
                                 ).classes(
                                     "json-viewer w-full text-xs rounded-md border-token max-h-[520px] overflow-y-auto overflow-x-auto"
+                                )
+                            with ui.tab_panel("slurm").classes("p-3 gap-2"):
+                                self.slurm_filename_label = ui.label("").classes(
+                                    "mono text-[11px] text-secondary-token"
+                                )
+                                self.slurm_code_view = ui.code(
+                                    "", language="bash"
+                                ).classes(
+                                    "w-full text-xs rounded-md border-token max-h-[520px] overflow-y-auto overflow-x-auto"
                                 )
 
                 self.result_section.set_visibility(False)
@@ -442,7 +514,12 @@ class GeneratorPanel:
         return self.generate()
 
     def _set_action_buttons_enabled(self, enabled: bool) -> None:
-        for btn in (self.copy_button, self.download_button):
+        for btn in (
+            self.copy_button,
+            self.download_button,
+            self.download_zip_button,
+            self.save_artifact_button,
+        ):
             if enabled:
                 btn.enable()
             else:
@@ -538,6 +615,13 @@ class GeneratorPanel:
             self.script_code_view.content = ""
             self.requirements_code_view.content = ""
             self.config_json_view.content = ""
+            self.slurm_filename_label.text = ""
+            self.slurm_code_view.content = ""
+            self.artifact_badge_label.text = "No saved artifacts"
+            self.artifact_badge_label.classes(replace="info-tag tag-neutral text-xs")
+            self.artifact_status_label.text = ""
+            self.artifact_history_container.clear()
+            self.artifact_history_container.set_visibility(False)
             self.result_section.set_visibility(False)
             self._set_action_buttons_enabled(False)
             return
@@ -580,8 +664,58 @@ class GeneratorPanel:
         self.script_code_view.content = result["script_code"]
         self.requirements_code_view.content = result["requirements_txt"]
         self.config_json_view.content = result["config_json"]
+        self.slurm_filename_label.text = build_slurm_filename(
+            result["task_type"], result["config_id"]
+        )
+        self.slurm_code_view.content = result.get("slurm_script") or ""
+        self._refresh_artifact_history(result["config_id"])
         self.result_section.set_visibility(True)
         self._set_action_buttons_enabled(True)
+
+    def _refresh_artifact_history(self, config_id: str | None) -> None:
+        """Render the saved-artifact badge and history rows for ``config_id``."""
+        ui = self._ui
+        self.artifact_history_container.clear()
+        if not config_id:
+            self.artifact_badge_label.text = "No saved artifacts yet"
+            self.artifact_badge_label.classes(replace="info-tag tag-neutral text-xs")
+            self.artifact_status_label.text = ""
+            self.artifact_history_container.set_visibility(False)
+            return
+        try:
+            artifacts = self._list_artifacts_fn(config_id)
+        except Exception:
+            artifacts = []
+
+        if not artifacts:
+            self.artifact_badge_label.text = "Not saved to artifacts yet"
+            self.artifact_badge_label.classes(replace="info-tag tag-neutral text-xs")
+            self.artifact_status_label.text = ""
+            self.artifact_history_container.set_visibility(False)
+            return
+
+        count = len(artifacts)
+        noun = "artifact" if count == 1 else "artifacts"
+        latest = artifacts[0]
+        self.artifact_badge_label.text = f"Saved ({count} {noun})"
+        self.artifact_badge_label.classes(replace="info-tag tag-success text-xs")
+        self.artifact_status_label.text = (
+            f"latest:{latest['artifact_id'][:8]} · "
+            f"sha:{latest['script_sha256'][:10]}"
+        )
+        with self.artifact_history_container:
+            for item in artifacts[:5]:
+                ts = str(item.get("created_at") or "")[:16].replace("T", " ")
+                with ui.row().classes(
+                    "w-full items-center justify-between gap-2 px-2.5 py-1 rounded surface-subtle border-token text-[11px] no-wrap"
+                ):
+                    ui.label(str(item.get("script_filename") or "")).classes(
+                        "mono font-medium truncate"
+                    )
+                    ui.label(
+                        f"{str(item.get('artifact_id') or '')[:8]} · {ts}"
+                    ).classes("mono text-secondary-token shrink-0")
+        self.artifact_history_container.set_visibility(True)
 
     def get_active_tab_text(self) -> str:
         """Return the text displayed in the currently active code viewer tab."""
@@ -593,6 +727,8 @@ class GeneratorPanel:
             return result["requirements_txt"]
         if active == "config":
             return result["config_json"]
+        if active == "slurm":
+            return result.get("slurm_script") or ""
         return result["script_code"]
 
     def copy_active_code(self) -> str:
@@ -621,6 +757,48 @@ class GeneratorPanel:
         self.save_downloaded_artifact(result)
         return True
 
+    def download_bundle_zip(self) -> bool:
+        """Trigger browser download of a ZIP archive containing script, deps, config, and SLURM launcher."""
+        result = self.current_result
+        if result is None:
+            self._safe_notify("Generate a valid script first.", type="warning")
+            return False
+        zip_bytes = package_bundle_zip(result)
+        zip_filename = f"{Path(result['script_filename']).stem}_bundle.zip"
+        self._ui.download(zip_bytes, zip_filename)
+        self.save_downloaded_artifact(result)
+        return True
+
+    def save_artifact(self) -> str | None:
+        """Explicitly persist the current generated bundle into SQLite ``artifacts``."""
+        result = self.current_result
+        if result is None:
+            self._safe_notify("Generate a valid script first.", type="warning")
+            return None
+        try:
+            artifact_id = self._insert_artifact_fn(dict(result))
+        except ValueError:
+            self.artifact_badge_label.text = "Config not saved yet"
+            self.artifact_badge_label.classes(replace="info-tag tag-warning text-xs")
+            self.artifact_status_label.text = (
+                "Save configuration first to store artifacts."
+            )
+            self._safe_notify(
+                "Save the configuration first before saving its script artifact.",
+                type="warning",
+            )
+            return None
+        except Exception as exc:
+            self._safe_notify(f"Could not save artifact: {exc}", type="warning")
+            return None
+
+        self._refresh_artifact_history(result["config_id"])
+        self._safe_notify(
+            f"Artifact saved ({artifact_id[:8]}).",
+            type="positive",
+        )
+        return artifact_id
+
     def save_downloaded_artifact(self, result: GenerationResult) -> str | None:
         """Record a downloaded bundle in SQLite; never blocks the download itself.
 
@@ -628,7 +806,7 @@ class GeneratorPanel:
         table holds just the scripts that were actually taken to run.
         """
         try:
-            artifact_id = insert_artifact(dict(result), self._db_path)
+            artifact_id = self._insert_artifact_fn(dict(result))
         except ValueError:
             self._safe_notify(
                 "Script downloaded. Save this config to keep a record of the script.",
@@ -640,8 +818,9 @@ class GeneratorPanel:
                 f"Script downloaded, but not recorded: {exc}", type="warning"
             )
             return None
+        self._refresh_artifact_history(result["config_id"])
         self._safe_notify(
-            f"Script downloaded and recorded (artifact {artifact_id[:8]}).",
+            f"Bundle downloaded and recorded (artifact {artifact_id[:8]}).",
             type="positive",
         )
         return artifact_id
@@ -655,6 +834,8 @@ def build_generator_panel(
     list_configs_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
     get_config_fn: Callable[[str], ConfigRecord | None] | None = None,
     get_parent_config_id_fn: Callable[[str], str | None] | None = None,
+    insert_artifact_fn: Callable[[dict[str, Any]], str] | None = None,
+    list_artifacts_fn: Callable[[str], list[dict[str, Any]]] | None = None,
     db_path: str | Path | None = None,
 ) -> GeneratorPanel:
     """Mount the Script Export panel inside ``container``."""
@@ -665,6 +846,8 @@ def build_generator_panel(
         list_configs_fn=list_configs_fn,
         get_config_fn=get_config_fn,
         get_parent_config_id_fn=get_parent_config_id_fn,
+        insert_artifact_fn=insert_artifact_fn,
+        list_artifacts_fn=list_artifacts_fn,
         db_path=db_path,
     )
 
