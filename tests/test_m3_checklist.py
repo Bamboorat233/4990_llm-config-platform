@@ -1,11 +1,12 @@
-"""M2.5 / M3.0 acceptance checklist tests (issue #66), first half: M2.5.
+"""M2.5 / M3.0 acceptance checklist tests (issues #66 & #67).
 
-Turns every Milestone 2.5 acceptance item in ``planning/TaskList.md`` into an
-executable assertion on the public generator contract:
+Turns every Milestone 2.5 and Milestone 3.0 acceptance item in
+``planning/TaskList.md`` into an executable assertion across the complete
+platform pipeline:
 
-    ConfigRecord -> app.codegen.generate_bundle() -> GenerationResult
-        (script_code, requirements_txt, syntax_ok, parity_ok, pitfall_issues,
-         marker_issues)
+    ConfigRecord -> store -> generate_bundle(include_slurm=True) -> artifacts
+        -> parse_log_file -> extract_verdicts_with_source -> score_verdicts
+        -> compare_experiments / evaluate_comparison -> Markdown export
 
 Expected values are written here from the TaskList wording and the model
 facts, not read back from the generator. Where a check could pass trivially
@@ -38,9 +39,13 @@ from __future__ import annotations
 import __future__
 import ast
 import hashlib
+import io
+import json
 import random
 import re
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -50,11 +55,22 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.codegen import ConfigValidationError, generate_bundle  # noqa: E402
+from app import store  # noqa: E402
+from app.codegen import (  # noqa: E402
+    ConfigValidationError,
+    build_slurm_filename,
+    generate_bundle,
+    package_bundle_zip,
+)
 from app.codegen.verify import check_known_pitfalls  # noqa: E402
+from app.compare import compare_experiments, render_comparison_markdown  # noqa: E402
+from app.parsing import parse_log_file  # noqa: E402
+from app.parsing.verdicts import extract_verdicts_with_source  # noqa: E402
 from app.registry import DEEPSEEK_ID, MISTRAL_ID, defaults_for  # noqa: E402
-from app.schemas import ConfigRecord  # noqa: E402
-from app.validation import KWARGS_WHITELISTS  # noqa: E402
+from app.schemas import ConfigRecord, config_fingerprint  # noqa: E402
+from app.scoring import load_gold_labels, score_verdicts  # noqa: E402
+from app.ui.compare import evaluate_comparison  # noqa: E402
+from app.validation import KWARGS_WHITELISTS, validate_pair_consistency  # noqa: E402
 
 MODELS = (MISTRAL_ID, DEEPSEEK_ID)
 TASKS = ("fine_tune", "inference")
@@ -597,3 +613,361 @@ def test_no_new_m2_5_checkbox_item_without_a_test():
 def test_this_module_has_no_cjk_characters():
     text = Path(__file__).read_text(encoding="utf-8")
     assert not re.search("[" + chr(0x3040) + "-" + chr(0x30FF) + chr(0x3400) + "-" + chr(0x4DBF) + chr(0x4E00) + "-" + chr(0x9FFF) + chr(0xAC00) + "-" + chr(0xD7AF) + "]", text)
+
+
+# ======================================================================
+# M3.0 - lineage store, pair consistency, adapter_path, SLURM/ZIP, E2E, docs (#62-#67)
+# ======================================================================
+
+
+def _write_synthetic_banner_log(
+    log_path: Path,
+    *,
+    script_filename: str,
+    marker: str,
+    verdict_lines: list[str],
+) -> None:
+    """Write a synthetic inference log matching generated script markers & banner layout."""
+    lines = [
+        "Done Loading the Model : 2026-12-03 10:00:01.000000",
+        "Done Loading the Tokenizer : 2026-12-03 10:00:02.000000",
+        "Done Preparing the Input : 2026-12-03 10:00:03.000000",
+        f"# Executed script: {script_filename}",
+    ]
+    for idx, verdict_text in enumerate(verdict_lines):
+        lines.extend(
+            [
+                f"Tokenizing Inputs : 2026-12-03 10:00:{10 + idx:02d}.000000",
+                "*************************************INPUTS****************************************",
+                f"### Claim: Sample claim {idx}",
+                "*************************************OUTPUT****************************************",
+                "### Response:",
+                verdict_text if verdict_text == "No response" else f"{marker}{verdict_text}",
+                f"Done Decoding the Output : 2026-12-03 10:00:{20 + idx:02d}.000000",
+            ]
+        )
+    lines.append("*************************************VERDICTS****************************************")
+    for idx, verdict_text in enumerate(verdict_lines):
+        lines.append(f"{idx} | {verdict_text}")
+    log_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+
+
+def test_m3_parent_config_lineage_and_artifacts_crud(tmp_path: Path) -> None:
+    """M3.0 (#62): configs.parent_config_id lineage and artifacts table CRUD."""
+    db_path = tmp_path / "m3_lineage.db"
+    ft_cfg = make_cfg(MISTRAL_ID, "fine_tune")
+    inf_cfg = make_cfg(
+        MISTRAL_ID,
+        "inference",
+        a={"adapter_path": "fineTuningOutput/final_model"},
+    )
+    store.insert_config(ft_cfg, db_path=db_path)
+    store.insert_config(inf_cfg, db_path=db_path, parent_config_id=ft_cfg.config_id)
+
+    assert store.get_parent_config_id(inf_cfg.config_id, db_path=db_path) == ft_cfg.config_id
+
+    # Clearing and re-linking parent config works; self-link & non-fine_tune parents are rejected.
+    other_inf = make_cfg(MISTRAL_ID, "inference", f={"temperature": 0.55})
+    store.insert_config(other_inf, db_path=db_path)
+    store.set_parent_config(inf_cfg.config_id, None, db_path=db_path)
+    assert store.get_parent_config_id(inf_cfg.config_id, db_path=db_path) is None
+    with pytest.raises(ValueError, match="own parent"):
+        store.set_parent_config(inf_cfg.config_id, inf_cfg.config_id, db_path=db_path)
+    with pytest.raises(ValueError, match="fine_tune"):
+        store.set_parent_config(inf_cfg.config_id, other_inf.config_id, db_path=db_path)
+    store.set_parent_config(inf_cfg.config_id, ft_cfg.config_id, db_path=db_path)
+    assert store.get_parent_config_id(inf_cfg.config_id, db_path=db_path) == ft_cfg.config_id
+
+    # Artifacts CRUD & idempotency
+    bundle_res = generate_bundle(inf_cfg, include_slurm=True, parent_cfg=ft_cfg)
+    art_id_1 = store.insert_artifact(dict(bundle_res), db_path=db_path)
+    art_id_2 = store.insert_artifact(dict(bundle_res), db_path=db_path)
+    assert art_id_1 == art_id_2
+
+    stored = store.get_artifact(art_id_1, db_path=db_path)
+    assert stored is not None
+    assert stored["script_filename"] == bundle_res["script_filename"]
+    assert stored["payload"]["slurm_script"] == bundle_res["slurm_script"]
+    assert len(store.list_artifacts(inf_cfg.config_id, db_path=db_path)) == 1
+
+    by_sha = store.find_artifact_by_sha(bundle_res["script_sha256"], db_path=db_path)
+    assert by_sha is not None and by_sha["artifact_id"] == art_id_1
+
+    # Deleting parent clears child parent_config_id; deleting child cascades its artifacts.
+    store.delete_config(ft_cfg.config_id, db_path=db_path)
+    assert store.get_parent_config_id(inf_cfg.config_id, db_path=db_path) is None
+    store.delete_config(inf_cfg.config_id, db_path=db_path)
+    assert store.get_artifact(art_id_1, db_path=db_path) is None
+
+
+def test_m3_validate_pair_consistency_catches_prompt_marker_mismatch() -> None:
+    """M3.0 (#63): validate_pair_consistency catches mismatched assistant_prompt / verdict_parse_marker."""
+    ft_cfg = make_cfg(
+        MISTRAL_ID,
+        "fine_tune",
+        p={"assistant_prompt": "### Response: "},
+    )
+    inf_cfg = make_cfg(
+        MISTRAL_ID,
+        "inference",
+        p={"verdict_parse_marker": "### Response: Verdict: "},
+    )
+
+    issues = validate_pair_consistency(ft_cfg, inf_cfg)
+    errors = [issue for issue in issues if issue["level"] == "error"]
+    assert any(issue["field"] == "p.verdict_parse_marker" for issue in errors)
+
+    with pytest.raises(ConfigValidationError) as exc_info:
+        generate_bundle(inf_cfg, parent_cfg=ft_cfg)
+    assert any(
+        issue["field"] == "p.verdict_parse_marker" for issue in exc_info.value.issues
+    )
+
+
+def test_m3_adapter_path_preserves_hash_when_unset_and_emits_peft_when_set() -> None:
+    """M3.0 (#63): a.adapter_path keeps M1/M2 config_hash when unset and emits PeftModel when set."""
+    expected_mistral_inf = (
+        "sha256:8ce3c5603831be2705cbce76c76eb59c6814ad0e8c99b314e7cfb38a8bc42a47"
+    )
+    cfg_none = make_cfg(MISTRAL_ID, "inference")
+    cfg_empty = make_cfg(MISTRAL_ID, "inference", a={"adapter_path": ""})
+    assert cfg_none.a.adapter_path is None
+    assert config_fingerprint(cfg_none) == expected_mistral_inf
+    assert config_fingerprint(cfg_empty) == expected_mistral_inf
+
+    cfg_adapter = make_cfg(
+        MISTRAL_ID,
+        "inference",
+        a={"adapter_path": "fineTuningOutput/final_model"},
+    )
+    assert config_fingerprint(cfg_adapter) != expected_mistral_inf
+    res = generate_bundle(cfg_adapter)
+    assert "from peft import PeftModel" in res["script_code"]
+    assert "PeftModel.from_pretrained(" in res["script_code"]
+    assert "peft>=0.13.0" in res["requirements_txt"]
+    assert res["syntax_ok"] is True
+    assert res["parity_ok"] is True
+    assert res["pitfall_issues"] == []
+    assert res["marker_issues"] == []
+
+
+def test_m3_slurm_bundle_and_zip_packaging() -> None:
+    """M3.0 (#63): generate_bundle(include_slurm=True) + package_bundle_zip() contain all 4 files."""
+    cfg_tp = make_cfg(
+        MISTRAL_ID,
+        "fine_tune",
+        a={"tp_plan": "auto", "device_map": None},
+    )
+    res_tp = generate_bundle(cfg_tp, include_slurm=True)
+    assert res_tp["slurm_script"] is not None
+    assert "torchrun --nproc_per_node=$SLURM_GPUS_ON_NODE" in res_tp["slurm_script"]
+
+    zip_bytes = package_bundle_zip(res_tp)
+    expected_sh = build_slurm_filename(cfg_tp)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+        assert names == {
+            res_tp["script_filename"],
+            "requirements.txt",
+            "config.json",
+            expected_sh,
+        }
+        assert "torchrun" in zf.read(expected_sh).decode("utf-8")
+
+    cfg_single = make_cfg(
+        DEEPSEEK_ID,
+        "inference",
+        a={"tp_plan": None, "device_map": "auto"},
+    )
+    res_single = generate_bundle(cfg_single, include_slurm=True)
+    assert res_single["slurm_script"] is not None
+    assert "torchrun" not in res_single["slurm_script"]
+    assert f"python {res_single['script_filename']}" in res_single["slurm_script"]
+
+
+def test_m3_pure_modules_have_no_top_level_nicegui_import() -> None:
+    """M3.0 architecture invariant: pure core + lazy UI modules do not import nicegui at top level."""
+    code = (
+        f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
+        "import app.registry, app.schemas, app.validation, app.store, "
+        "app.codegen, app.parsing, app.parsing.verdicts, app.scoring, app.compare, "
+        "app.ui.console, app.ui.generator, app.ui.results, app.ui.compare; "
+        "assert 'nicegui' not in sys.modules, 'nicegui imported at module load'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_m3_full_closed_loop_e2e_flow(tmp_path: Path) -> None:
+    """M3.0 closed-loop E2E: save configs -> link parent -> bundle & artifact -> parse & score -> compare -> .md."""
+    db_path = tmp_path / "m3_e2e.db"
+    gold_path = tmp_path / "gold.json"
+    gold_rows = [
+        {"id": 0, "label": "True"},
+        {"id": 1, "label": "False"},
+        {"id": 2, "label": "Conflicting"},
+        {"id": 3, "label": "True"},
+    ]
+    gold_path.write_text(json.dumps(gold_rows), encoding="utf-8")
+
+    # 1. Save parent fine-tune config and two inference configs (baseline vs candidate)
+    ft_cfg = make_cfg(MISTRAL_ID, "fine_tune")
+    cfg_a = make_cfg(
+        MISTRAL_ID,
+        "inference",
+        a={"adapter_path": "fineTuningOutput/final_model"},
+        c={"test_data_file": str(gold_path)},
+        f={"temperature": 0.9},
+    )
+    cfg_b = make_cfg(
+        MISTRAL_ID,
+        "inference",
+        a={"adapter_path": "fineTuningOutput/final_model"},
+        c={"test_data_file": str(gold_path)},
+        f={"temperature": 0.15},
+    )
+    store.insert_config(ft_cfg, db_path=db_path)
+    store.insert_config(cfg_a, db_path=db_path, parent_config_id=ft_cfg.config_id)
+    store.insert_config(cfg_b, db_path=db_path, parent_config_id=ft_cfg.config_id)
+    store.rename_config(cfg_a.config_id, "C1", db_path=db_path)
+    store.rename_config(cfg_b.config_id, "C2", db_path=db_path)
+
+    # 2. Generate verified bundles and persist artifacts
+    res_a = generate_bundle(cfg_a, include_slurm=True, parent_cfg=ft_cfg)
+    res_b = generate_bundle(cfg_b, include_slurm=True, parent_cfg=ft_cfg)
+    for res in (res_a, res_b):
+        assert res["syntax_ok"] is True
+        assert res["parity_ok"] is True
+        assert res["pitfall_issues"] == []
+        assert res["marker_issues"] == []
+        assert res["slurm_script"] is not None
+        assert len(package_bundle_zip(res)) > 0
+        store.insert_artifact(dict(res), db_path=db_path)
+    assert len(store.list_artifacts(cfg_a.config_id, db_path=db_path)) == 1
+    assert len(store.list_artifacts(cfg_b.config_id, db_path=db_path)) == 1
+
+    # 3. Simulate Fir execution logs using the generated scripts' markers & parse/score them
+    log_a = tmp_path / "run_a.log"
+    log_b = tmp_path / "run_b.log"
+    _write_synthetic_banner_log(
+        log_a,
+        script_filename=res_a["script_filename"],
+        marker=cfg_a.p.verdict_parse_marker,
+        verdict_lines=["True", "True", "Conflicting</s>", "No response"],
+    )
+    _write_synthetic_banner_log(
+        log_b,
+        script_filename=res_b["script_filename"],
+        marker=cfg_b.p.verdict_parse_marker,
+        verdict_lines=["True", "False", "Conflicting", "True"],
+    )
+
+    gold_labels = load_gold_labels(gold_path)
+    for cfg, log_path in ((cfg_a, log_a), (cfg_b, log_b)):
+        parsed = parse_log_file(log_path)
+        assert parsed["family"] == "inference"
+        assert parsed["status"] == "success"
+        source, verdicts = extract_verdicts_with_source(
+            log_path,
+            marker=cfg.p.verdict_parse_marker,
+            labels=cfg.c.label_values,
+        )
+        score = score_verdicts(
+            verdicts,
+            gold_labels,
+            marker=cfg.p.verdict_parse_marker,
+            labels=cfg.c.label_values,
+            source=source,
+        )
+        run_id = store.insert_run(parsed, cfg.config_id, db_path=db_path)
+        store.upsert_score(run_id, score, db_path=db_path)
+
+    # 4. Compare experiments via engine + UI view-model + Markdown export
+    report = compare_experiments(cfg_a.config_id, cfg_b.config_id, db_path=db_path)
+    assert report["same_model"] is True
+    assert report["same_task_type"] is True
+    assert [d["field"] for d in report["param_diffs"]] == ["f.temperature"]
+    assert report["exact_deltas"] is not None
+    assert report["inclusive_deltas"] is not None
+    assert report["exact_deltas"]["accuracy"] == pytest.approx(0.5)
+    assert report["exact_deltas"]["empty_rate"] == pytest.approx(-0.25)
+    assert report["inclusive_deltas"]["accuracy"] == pytest.approx(1.0 - round(2 / 3, 4), abs=1e-4)
+
+    state = evaluate_comparison(cfg_a.config_id, cfg_b.config_id, db_path=db_path)
+    assert state.ready is True
+    assert state.warnings == []
+    md = render_comparison_markdown(report)
+    assert state.markdown == md
+    assert "f.temperature" in md
+    assert "Exact Match" in md
+    assert "Inclusive (Exact + Recovered)" in md
+
+
+def test_m3_documentation_exists_and_covers_required_sections() -> None:
+    """M3.0 (#67): README.md and docs/USER_GUIDE.md exist and document v3.0 features."""
+    readme_path = ROOT / "README.md"
+    guide_path = ROOT / "docs" / "USER_GUIDE.md"
+    assert readme_path.is_file()
+    assert guide_path.is_file()
+
+    readme = readme_path.read_text(encoding="utf-8")
+    for required in (
+        "./img/fyr.png",
+        "./img/demo.gif",
+        "./img/image2.png",
+        "./img/image3.png",
+        "./img/image4.png",
+        "docs/USER_GUIDE.md",
+        "Script Export",
+        "Compare",
+        "Fir",
+        "SharePoint",
+        "app/compare.py",
+        "app/ui/compare.py",
+        "app/codegen/slurm_gen.py",
+        "Fixed",
+    ):
+        assert required in readme, f"README.md missing expected reference: {required!r}"
+
+    guide = guide_path.read_text(encoding="utf-8")
+    for required in (
+        "Environment Setup",
+        "System Architecture",
+        "SQLite Schema",
+        "configs",
+        "runs",
+        "scores",
+        "artifacts",
+        "parent_config_id",
+        "Code Generation & Verification Logic",
+        "PeftModel.from_pretrained",
+        "torchrun",
+        "Fir Daemon-Less Push-Pull Workflow",
+        "Exact Match",
+        "Inclusive",
+        "Option B",
+        "End-to-End User Manual",
+        "Troubleshooting",
+        "check_no_cjk.py",
+    ):
+        assert required in guide, f"docs/USER_GUIDE.md missing expected section/term: {required!r}"
+
+
+def test_m3_repository_language_policy_has_no_cjk() -> None:
+    """Repo CI rule: check_no_cjk.py must pass with zero CJK characters."""
+    script = ROOT / ".github" / "scripts" / "check_no_cjk.py"
+    assert script.is_file()
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
