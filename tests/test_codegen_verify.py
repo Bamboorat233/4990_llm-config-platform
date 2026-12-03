@@ -240,16 +240,13 @@ def test_deps_gen_conditional_requirements() -> None:
     inf_ds_q = _make_cfg(
         DEEPSEEK_ID,
         "inference",
-        a={"quantization": "4bit", "attn_implementation": "flash_attention_2"},
+        a={
+            "quantization": "4bit",
+            "attn_implementation": "flash_attention_2",
+            "adapter_path": "fineTuningOutput/final_model",
+        },
     )
-    # Simulate adapter_path (compatible with Issue #62 ModelSection extension)
-    inf_ds_q_proxy = SimpleNamespace(
-        model_id=inf_ds_q.model_id,
-        task_type=inf_ds_q.task_type,
-        a=SimpleNamespace(**inf_ds_q.a.model_dump(), adapter_path="fineTuningOutput/final_model"),
-        d=inf_ds_q.d,
-    )
-    reqs_inf_ds_q = generate_requirements_txt(inf_ds_q_proxy)  # type: ignore[arg-type]
+    reqs_inf_ds_q = generate_requirements_txt(inf_ds_q)
     assert "peft>=0.13.0" in reqs_inf_ds_q
     assert "bitsandbytes>=0.44.0" in reqs_inf_ds_q
     assert "flash-attn>=2.6.0" in reqs_inf_ds_q

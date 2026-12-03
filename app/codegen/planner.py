@@ -137,6 +137,12 @@ def build_script_filename(cfg: ConfigRecord) -> str:
     return filename
 
 
+def build_slurm_filename(cfg: ConfigRecord) -> str:
+    """Return ``run_<task>_<id8>.sh`` matching spec section 3.5."""
+    id8 = _id8_for(cfg.config_id)
+    return f"run_{cfg.task_type}_{id8}.sh"
+
+
 def build_script_plan(
     cfg: ConfigRecord,
     *,
@@ -236,4 +242,5 @@ __all__ = [
     "TASK_FILENAME_PREFIXES",
     "build_script_filename",
     "build_script_plan",
+    "build_slurm_filename",
 ]

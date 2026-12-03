@@ -18,7 +18,7 @@ from typing import Any
 
 from app.codegen import ConfigValidationError, GenerationResult, generate_bundle
 from app.schemas import ConfigRecord, ValidationIssue
-from app.store import get_config, insert_artifact, list_configs
+from app.store import get_config, get_parent_config_id, insert_artifact, list_configs
 
 ACTIVE_FORM_SOURCE = "__active__"
 
@@ -167,8 +167,10 @@ class GeneratorPanel:
         container: Any,
         *,
         active_config_fn: Callable[[], ConfigRecord] | None = None,
+        parent_config_fn: Callable[[], ConfigRecord | None] | None = None,
         list_configs_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         get_config_fn: Callable[[str], ConfigRecord | None] | None = None,
+        get_parent_config_id_fn: Callable[[str], str | None] | None = None,
         db_path: str | Path | None = None,
     ) -> None:
         from nicegui import ui
@@ -177,6 +179,7 @@ class GeneratorPanel:
         self.container = container
         self._db_path = db_path
         self._active_config_fn = active_config_fn
+        self._parent_config_fn = parent_config_fn
 
         if list_configs_fn is not None:
             self._list_configs_fn = list_configs_fn
@@ -187,6 +190,11 @@ class GeneratorPanel:
             self._get_config_fn = get_config_fn
         else:
             self._get_config_fn = lambda cid: get_config(cid, db_path)
+
+        if get_parent_config_id_fn is not None:
+            self._get_parent_config_id_fn = get_parent_config_id_fn
+        else:
+            self._get_parent_config_id_fn = lambda cid: get_parent_config_id(cid, db_path)
 
         self.selected_source: str = (
             ACTIVE_FORM_SOURCE if self._active_config_fn is not None else ""
@@ -456,11 +464,24 @@ class GeneratorPanel:
             )
         return cfg, f"Saved Config ({self.selected_source[:8]})"
 
+    def _resolve_parent_config(self, cfg: ConfigRecord) -> ConfigRecord | None:
+        if cfg.task_type != "inference":
+            return None
+        if self.selected_source == ACTIVE_FORM_SOURCE:
+            return self._parent_config_fn() if self._parent_config_fn is not None else None
+        parent_id = self._get_parent_config_id_fn(cfg.config_id)
+        if not parent_id:
+            return None
+        return self._get_config_fn(parent_id)
+
     def generate(self) -> GeneratorStateView:
         """Evaluate the selected config and update banners, badges, and code viewers."""
         try:
             cfg, source_label = self._resolve_selected_config()
-            state = evaluate_generation(cfg, source_label=source_label)
+            parent_cfg = self._resolve_parent_config(cfg)
+            state = evaluate_generation(
+                cfg, parent_cfg=parent_cfg, source_label=source_label
+            )
         except Exception as exc:
             state = GeneratorStateView(
                 blocked=True,
@@ -630,16 +651,20 @@ def build_generator_panel(
     container: Any,
     *,
     active_config_fn: Callable[[], ConfigRecord] | None = None,
+    parent_config_fn: Callable[[], ConfigRecord | None] | None = None,
     list_configs_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
     get_config_fn: Callable[[str], ConfigRecord | None] | None = None,
+    get_parent_config_id_fn: Callable[[str], str | None] | None = None,
     db_path: str | Path | None = None,
 ) -> GeneratorPanel:
     """Mount the Script Export panel inside ``container``."""
     return GeneratorPanel(
         container=container,
         active_config_fn=active_config_fn,
+        parent_config_fn=parent_config_fn,
         list_configs_fn=list_configs_fn,
         get_config_fn=get_config_fn,
+        get_parent_config_id_fn=get_parent_config_id_fn,
         db_path=db_path,
     )
 
