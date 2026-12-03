@@ -142,6 +142,11 @@ def init_db(db_path: str | Path | None = None) -> None:
             }
             if "name" not in columns:
                 conn.execute("ALTER TABLE configs ADD COLUMN name TEXT")
+            if "parent_config_id" not in columns:
+                conn.execute(
+                    "ALTER TABLE configs ADD COLUMN parent_config_id TEXT "
+                    "REFERENCES configs(config_id)"
+                )
 
 
 def find_by_hash(
@@ -156,7 +161,37 @@ def find_by_hash(
     return row[0] if row is not None else None
 
 
-def insert_config(cfg: ConfigRecord, db_path: str | Path | None = None) -> str:
+def _validate_parent_link(
+    conn: sqlite3.Connection,
+    config_id: str,
+    parent_config_id: str | None,
+) -> str | None:
+    """Validate and normalize an optional parent fine-tune config link."""
+    clean_parent = (parent_config_id or "").strip() or None
+    if clean_parent is None:
+        return None
+    if clean_parent == config_id:
+        raise ValueError("A configuration cannot be its own parent.")
+    parent_row = conn.execute(
+        "SELECT task_type FROM configs WHERE config_id = ?",
+        (clean_parent,),
+    ).fetchone()
+    if parent_row is None:
+        raise ValueError(f"Parent configuration not found: {clean_parent}")
+    if parent_row[0] != "fine_tune":
+        raise ValueError(
+            f"Parent configuration {clean_parent} must have task_type 'fine_tune', "
+            f"got '{parent_row[0]}'."
+        )
+    return clean_parent
+
+
+def insert_config(
+    cfg: ConfigRecord,
+    db_path: str | Path | None = None,
+    *,
+    parent_config_id: str | None = None,
+) -> str:
     """Save cfg and return its ID; reject identical functional settings.
 
     The fingerprint comes from config_fingerprint in app/schemas.py.
@@ -169,13 +204,18 @@ def insert_config(cfg: ConfigRecord, db_path: str | Path | None = None) -> str:
 
     try:
         with closing(sqlite3.connect(_database_path(db_path))) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
             with conn:
+                clean_parent = _validate_parent_link(
+                    conn, saved_cfg.config_id, parent_config_id
+                )
                 conn.execute(
                     """
                     INSERT INTO configs (
                         config_id, config_hash, model_id, task_type,
-                        run_status, created_at, created_by, notes, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        run_status, created_at, created_by, notes,
+                        payload_json, parent_config_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         saved_cfg.config_id,
@@ -187,6 +227,7 @@ def insert_config(cfg: ConfigRecord, db_path: str | Path | None = None) -> str:
                         saved_cfg.created_by,
                         saved_cfg.notes,
                         saved_cfg.model_dump_json(),
+                        clean_parent,
                     ),
                 )
     except sqlite3.IntegrityError as exc:
@@ -209,7 +250,8 @@ def list_configs(db_path: str | Path | None = None) -> list[dict]:
         rows = conn.execute(
             """
             SELECT config_id, config_hash, model_id, task_type,
-                   run_status, created_at, created_by, notes, name
+                   run_status, created_at, created_by, notes, name,
+                   parent_config_id
             FROM configs
             ORDER BY created_at DESC, config_id DESC
             """
@@ -264,10 +306,48 @@ def rename_config(
     return clean
 
 
+def set_parent_config(
+    config_id: str,
+    parent_config_id: str | None,
+    db_path: str | Path | None = None,
+) -> None:
+    """Link an inference config to its parent fine-tune config (or clear with None)."""
+    init_db(db_path)
+    with closing(sqlite3.connect(_database_path(db_path))) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        with conn:
+            if conn.execute(
+                "SELECT 1 FROM configs WHERE config_id = ?", (config_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Configuration not found: {config_id}")
+            clean_parent = _validate_parent_link(conn, config_id, parent_config_id)
+            conn.execute(
+                "UPDATE configs SET parent_config_id = ? WHERE config_id = ?",
+                (clean_parent, config_id),
+            )
+
+
+def get_parent_config_id(
+    config_id: str, db_path: str | Path | None = None
+) -> str | None:
+    """Return the linked parent fine-tune config_id for ``config_id``, or None."""
+    init_db(db_path)
+    with closing(sqlite3.connect(_database_path(db_path))) as conn:
+        row = conn.execute(
+            "SELECT parent_config_id FROM configs WHERE config_id = ?",
+            (config_id,),
+        ).fetchone()
+    return row[0] if row is not None else None
+
+
 def delete_config(config_id: str, db_path: str | Path | None = None) -> None:
     """Permanently remove a saved configuration by its ID."""
     init_db(db_path)
     with closing(sqlite3.connect(_database_path(db_path))) as conn, conn:
+        conn.execute(
+            "UPDATE configs SET parent_config_id = NULL WHERE parent_config_id = ?",
+            (config_id,),
+        )
         conn.execute("DELETE FROM artifacts WHERE config_id = ?", (config_id,))
         conn.execute("DELETE FROM configs WHERE config_id = ?", (config_id,))
 

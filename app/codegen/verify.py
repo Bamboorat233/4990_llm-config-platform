@@ -322,6 +322,8 @@ def _check_config_dict_parity(
         for k, exp_val in dumped[sec].items():
             if cfg.task_type == "inference" and sec == "c" and k in ("train_data_file", "eval_data_file"):
                 continue
+            if cfg.task_type == "inference" and sec == "a" and k == "adapter_path":
+                exp_val = _resolve_adapter_path(cfg)
             if cfg.task_type == "inference" and sec == "b" and k == "fix_mistral_regex":
                 exp_val = bool(cfg.b.fix_mistral_regex and base_model_id == MISTRAL_ID)
             if k not in sec_actual:
@@ -733,8 +735,8 @@ def check_parameter_parity(cfg: ConfigRecord, code: str) -> list[dict[str, Any]]
     else:
         # Inference call sites
         adapter_path = _resolve_adapter_path(cfg)
+        peft_calls = _find_calls(tree, "PeftModel.from_pretrained")
         if adapter_path is not None:
-            peft_calls = _find_calls(tree, "PeftModel.from_pretrained")
             if not peft_calls:
                 diffs.append(
                     _diff(
@@ -745,6 +747,26 @@ def check_parameter_parity(cfg: ConfigRecord, code: str) -> list[dict[str, Any]]
                     )
                 )
             else:
+                if len(peft_calls[0].args) < 2:
+                    diffs.append(
+                        _diff(
+                            "a.adapter_path",
+                            "CONFIG['adapter_path']",
+                            None,
+                            "PeftModel.from_pretrained() must pass adapter_path as second argument.",
+                        )
+                    )
+                else:
+                    arg1_expr = _normalize_expr(ast.unparse(peft_calls[0].args[1]))
+                    if arg1_expr != _normalize_expr("CONFIG['adapter_path']"):
+                        diffs.append(
+                            _diff(
+                                "a.adapter_path",
+                                "CONFIG['adapter_path']",
+                                arg1_expr,
+                                "PeftModel.from_pretrained() adapter argument does not reference CONFIG['adapter_path'].",
+                            )
+                        )
                 pkw = _call_kwargs(peft_calls[0])
                 _check_kw_literal(
                     diffs,
@@ -754,6 +776,15 @@ def check_parameter_parity(cfg: ConfigRecord, code: str) -> list[dict[str, Any]]
                     "a.local_files_only",
                     "PeftModel.from_pretrained",
                 )
+        elif peft_calls:
+            diffs.append(
+                _diff(
+                    "a.adapter_path",
+                    None,
+                    "PeftModel.from_pretrained",
+                    "Unexpected PeftModel.from_pretrained() call when a.adapter_path is not set.",
+                )
+            )
 
         chat_calls = _find_calls(tree, "tokenizer.apply_chat_template")
         if not chat_calls:

@@ -66,6 +66,7 @@ class ModelSection(BaseModel):
     attn_implementation: Literal["eager", "sdpa", "flash_attention_2"] | None = None
     quantization: Literal["4bit", "8bit"] | None = None
     trust_remote_code: bool = False
+    adapter_path: str | None = None
 
 
 class TokenizerSection(BaseModel):
@@ -273,6 +274,14 @@ def config_fingerprint(cfg: ConfigRecord) -> str:
         for key, value in cfg.model_dump(mode="json").items()
         if key not in _FINGERPRINT_EXCLUDED_KEYS
     }
+    # Preserve exact M1/M2 fingerprints whenever a.adapter_path is unset/empty.
+    a_section = payload.get("a")
+    if isinstance(a_section, dict):
+        adapter_path = a_section.get("adapter_path")
+        if adapter_path is None or (
+            isinstance(adapter_path, str) and not adapter_path.strip()
+        ):
+            a_section.pop("adapter_path", None)
     serialised = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(serialised.encode("utf-8")).hexdigest()
 

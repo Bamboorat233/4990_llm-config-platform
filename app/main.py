@@ -28,16 +28,18 @@ from typing import Any
 from nicegui import binding, ui
 
 from app.registry import DEEPSEEK_ID, MISTRAL_ID, MODELS, defaults_for
-from app.schemas import ConfigRecord, config_fingerprint
+from app.schemas import ConfigRecord, ValidationIssue, config_fingerprint
 from app.store import (
     delete_config,
     duplicate_config,
     find_by_hash,
     get_config,
+    get_parent_config_id,
     init_db,
     insert_config,
     list_configs,
     rename_config,
+    set_parent_config,
 )
 from app.ui.console import build_console
 from app.ui.generator import build_generator_panel
@@ -48,7 +50,7 @@ from app.ui.prompt_preview import (
     render_prompt_preview,
 )
 from app.ui.results import build_results_panel
-from app.validation import validate_cross_fields
+from app.validation import validate_cross_fields, validate_pair_consistency
 
 # Options for the model selector (value -> label)
 AVAILABLE_MODELS = {
@@ -628,6 +630,7 @@ class PlatformUI:
         self.status_text = "Valid"
         self.saved_count = 0
         self.active_config_id: str | None = None
+        self.selected_parent_config_id: str | None = None
 
         # Sample claim/question/answer used for live formatting & preview
         self.sample_overrides: dict[str, str] = dict(SAMPLE_VALUES)
@@ -649,9 +652,12 @@ class PlatformUI:
         self.side_tabs: Any = None
         self.data_fine_tune_container: Any = None
         self.data_inference_container: Any = None
+        self.inference_adapter_container: Any = None
+        self.parent_config_select: Any = None
         self.system_prompt_container: Any = None
         self.user_prompt_container: Any = None
         self.assistant_prompt_container: Any = None
+        self.verdict_parse_marker_container: Any = None
         self.saved_configs_container: Any = None
         self.console: Any = None
         self.prompt_preview: Any = None
@@ -754,6 +760,17 @@ class PlatformUI:
                         self._set_path_value(
                             "p.verdict_parse_marker", default_val
                         )
+                        marker_w = self.field_widgets.get("p.verdict_parse_marker")
+                        if marker_w is not None:
+                            marker_w.value = populated
+                    elif (
+                        path == "p.verdict_parse_marker"
+                        and self.current_task_type == "inference"
+                    ):
+                        self._set_path_value("p.assistant_prompt", default_val)
+                        assist_w = self.field_widgets.get("p.assistant_prompt")
+                        if assist_w is not None:
+                            assist_w.value = populated
                     self._refresh_console_soon()
                     return
 
@@ -778,6 +795,27 @@ class PlatformUI:
                 self._set_path_value(path, val)
                 if path == "p.assistant_prompt":
                     self._set_path_value("p.verdict_parse_marker", val)
+                    marker_w = self.field_widgets.get("p.verdict_parse_marker")
+                    if marker_w is not None:
+                        prev_batch = self.is_batch_updating
+                        self.is_batch_updating = True
+                        try:
+                            marker_w.value = "" if val is None else str(val)
+                        finally:
+                            self.is_batch_updating = prev_batch
+                elif (
+                    path == "p.verdict_parse_marker"
+                    and self.current_task_type == "inference"
+                ):
+                    self._set_path_value("p.assistant_prompt", val)
+                    assist_w = self.field_widgets.get("p.assistant_prompt")
+                    if assist_w is not None:
+                        prev_batch = self.is_batch_updating
+                        self.is_batch_updating = True
+                        try:
+                            assist_w.value = "" if val is None else str(val)
+                        finally:
+                            self.is_batch_updating = prev_batch
             self._refresh_console_soon()
 
         widget.on_value_change(on_change)
@@ -997,6 +1035,74 @@ class PlatformUI:
     # ------------------------------------------------------------------
     # Config assembly and state loading
     # ------------------------------------------------------------------
+    def get_selected_parent_config(self) -> ConfigRecord | None:
+        """Return the linked fine-tune parent ConfigRecord when selected for inference."""
+        if (
+            self.current_task_type != "inference"
+            or not self.selected_parent_config_id
+        ):
+            return None
+        return get_config(self.selected_parent_config_id)
+
+    def validate_current_config(self, cfg: ConfigRecord) -> list[ValidationIssue]:
+        """Validate single-config rules plus pair consistency when linked to a parent."""
+        issues: list[ValidationIssue] = list(validate_full_config(cfg))
+        if cfg.task_type == "inference" and self.selected_parent_config_id:
+            parent_cfg = get_config(self.selected_parent_config_id)
+            if parent_cfg is not None:
+                issues.extend(validate_pair_consistency(parent_cfg, cfg))
+        return issues
+
+    def _build_parent_config_options(self) -> dict[str, str]:
+        """Build dropdown options for linking an inference config to a saved fine-tune config."""
+        options: dict[str, str] = {"": "None (standalone inference)"}
+        for row in list_configs():
+            if row.get("task_type") != "fine_tune":
+                continue
+            cid = str(row.get("config_id") or "")
+            if not cid:
+                continue
+            model_short = SHORT_MODEL_NAMES.get(
+                row.get("model_id", ""), str(row.get("model_id") or "")
+            )
+            name = str(row.get("name") or "").strip()
+            prefix = f"{name} · {cid[:8]}" if name else cid[:8]
+            options[cid] = f"{prefix} · {model_short}"
+        return options
+
+    def refresh_parent_config_options(self) -> None:
+        """Refresh the linked fine-tune config selector from SQLite."""
+        if self.parent_config_select is None:
+            return
+        options = self._build_parent_config_options()
+        self.parent_config_select.options = options
+        if (
+            self.selected_parent_config_id
+            and self.selected_parent_config_id not in options
+        ):
+            self.selected_parent_config_id = None
+        target_val = self.selected_parent_config_id or ""
+        if self.parent_config_select.value != target_val:
+            prev_batch = self.is_batch_updating
+            self.is_batch_updating = True
+            try:
+                self.parent_config_select.value = target_val
+            finally:
+                self.is_batch_updating = prev_batch
+        self.parent_config_select.update()
+
+    def on_parent_config_changed(self, e: Any) -> None:
+        """Update selected parent fine-tune config and re-run pair validation."""
+        if self.is_batch_updating:
+            return
+        raw_val = (
+            e.value
+            if hasattr(e, "value")
+            else (self.parent_config_select.value if self.parent_config_select else "")
+        )
+        self.selected_parent_config_id = str(raw_val or "").strip() or None
+        self.refresh_console()
+
     def build_config_record(self) -> ConfigRecord:
         """Assemble the current UI state into a validated Pydantic ConfigRecord."""
         payload = copy.deepcopy(self.form_state)
@@ -1004,6 +1110,10 @@ class PlatformUI:
         payload["task_type"] = self.current_task_type
         payload["created_by"] = self.created_by_val or None
         payload["notes"] = self.notes_val or None
+
+        a = payload.get("a", {})
+        if isinstance(a.get("adapter_path"), str) and not a["adapter_path"].strip():
+            a["adapter_path"] = None
 
         p = payload.get("p", {})
         if isinstance(p.get("user_prompt_template"), str):
@@ -1077,12 +1187,13 @@ class PlatformUI:
                     "task_type",
                     "created_by",
                     "notes",
+                    "parent_config_id",
                 } or path.startswith("h."):
                     continue
                 val = self._get_path_value(path)
                 if hasattr(widget, "value"):
                     if val is None:
-                        if path.startswith("p."):
+                        if path.startswith("p.") or path == "a.adapter_path":
                             widget.value = ""
                     elif isinstance(val, list):
                         widget.value = ", ".join(str(x) for x in val)
@@ -1100,6 +1211,11 @@ class PlatformUI:
                 for k, v in existing_kwargs.items():
                     val_str = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
                     panel.add_row(initial_key=k, initial_val=val_str)
+
+            if self.current_task_type != "inference":
+                self.selected_parent_config_id = None
+            if self.parent_config_select is not None:
+                self.parent_config_select.value = self.selected_parent_config_id or ""
 
             self._update_visibility()
         finally:
@@ -1126,6 +1242,8 @@ class PlatformUI:
                 element.set_visibility(is_fine_tune)
         if self.data_inference_container is not None:
             self.data_inference_container.set_visibility(not is_fine_tune)
+        if self.inference_adapter_container is not None:
+            self.inference_adapter_container.set_visibility(not is_fine_tune)
 
         # Apply per-model, per-task prompt visibility from app/model_prompts.json
         prompt_vis = get_prompt_visibility(
@@ -1143,6 +1261,8 @@ class PlatformUI:
             self.assistant_prompt_container.set_visibility(
                 prompt_vis["assistant_prompt"]
             )
+        if self.verdict_parse_marker_container is not None:
+            self.verdict_parse_marker_container.set_visibility(not is_fine_tune)
 
         if (
             not is_fine_tune
@@ -1157,6 +1277,7 @@ class PlatformUI:
     def _switch_defaults(self) -> None:
         """Reload registry defaults while preserving user metadata."""
         saved_by, saved_notes = self.created_by_val, self.notes_val
+        self.selected_parent_config_id = None
         self.load_state(defaults_for(self.current_model_id, self.current_task_type))
         self.created_by_val, self.notes_val = saved_by, saved_notes
         if "created_by" in self.field_widgets:
@@ -1196,7 +1317,24 @@ class PlatformUI:
         """Persist config to SQLite with SHA-256 hash deduplication."""
         fingerprint = config_fingerprint(cfg)
         existing_id = find_by_hash(fingerprint)
+        desired_parent = (
+            self.selected_parent_config_id
+            if cfg.task_type == "inference" and self.selected_parent_config_id
+            else None
+        )
         if existing_id is not None:
+            if (
+                existing_id == self.active_config_id
+                and cfg.task_type == "inference"
+                and desired_parent != get_parent_config_id(existing_id)
+            ):
+                set_parent_config(existing_id, desired_parent)
+                self.refresh_saved_configs_list()
+                ui.notify(
+                    f"Updated linked parent config for {existing_id[:8]}",
+                    type="positive",
+                )
+                return
             ui.notify(
                 f"An identical experiment config already exists (ID: {existing_id[:8]})",
                 type="warning",
@@ -1207,6 +1345,8 @@ class PlatformUI:
         cfg.created_by = self.created_by_val or None
         cfg.notes = self.notes_val or None
         saved_id = insert_config(cfg)
+        if desired_parent is not None:
+            set_parent_config(saved_id, desired_parent)
         self.active_config_id = saved_id
         ui.notify(f"Config successfully saved (ID: {saved_id[:8]})", type="positive")
         self.refresh_saved_configs_list()
@@ -1214,6 +1354,7 @@ class PlatformUI:
     def reset_to_defaults(self) -> None:
         """Reset the form back to registry defaults for current model and task."""
         self.active_config_id = None
+        self.selected_parent_config_id = None
         self.load_state(defaults_for(self.current_model_id, self.current_task_type))
         self.refresh_saved_configs_list()
         ui.notify("Form reset to registry defaults.", type="info")
@@ -1225,6 +1366,10 @@ class PlatformUI:
             ui.notify(f"Config {config_id} not found.", type="negative")
             return
         self.active_config_id = config_id
+        parent_id = get_parent_config_id(config_id)
+        self.selected_parent_config_id = (
+            parent_id if cfg.task_type == "inference" else None
+        )
         self.load_state(cfg.model_dump())
         self.refresh_saved_configs_list()
         ui.notify(f"Loaded config {config_id[:8]}", type="positive")
@@ -1233,6 +1378,10 @@ class PlatformUI:
         """Clone a saved config as an unsaved draft with a new ID and timestamp."""
         clone = duplicate_config(config_id)
         self.active_config_id = None
+        parent_id = get_parent_config_id(config_id)
+        self.selected_parent_config_id = (
+            parent_id if clone.task_type == "inference" else None
+        )
         self.load_state(clone.model_dump())
         self.refresh_saved_configs_list()
         ui.notify(
@@ -1309,6 +1458,7 @@ class PlatformUI:
         self.saved_configs_container.clear()
         configs = list_configs()
         self.saved_count = len(configs)
+        self.refresh_parent_config_options()
         if self.results_panel is not None:
             self.results_panel.refresh_config_options()
         if self.generator_panel is not None:
@@ -1610,6 +1760,16 @@ def _build_prompt_card(platform: PlatformUI) -> None:
                 placeholder="### Response: Verdict: ",
             )
 
+        platform.verdict_parse_marker_container = ui.column().classes(
+            "w-full min-w-0 gap-0"
+        )
+        with platform.verdict_parse_marker_container:
+            platform.text_field(
+                "p.verdict_parse_marker",
+                "Verdict Parse Marker",
+                placeholder="### Response: Verdict: ",
+            )
+
 
 def _build_component_panel(platform: PlatformUI, key: str) -> None:
     """Contents of one pipeline tab panel (Components a-h)."""
@@ -1642,6 +1802,27 @@ def _build_component_panel(platform: PlatformUI, key: str) -> None:
         with ui.row().classes("w-full gap-6 pt-1"):
             platform.switch_field("a.local_files_only", "Local Files Only (offline)")
             platform.switch_field("a.trust_remote_code", "Trust Remote Code")
+        platform.inference_adapter_container = ui.column().classes("w-full gap-3 pt-2")
+        with platform.inference_adapter_container:
+            with ui.grid(columns=2).classes("w-full gap-4"):
+                platform.text_field(
+                    "a.adapter_path",
+                    "LoRA Adapter Path (optional)",
+                    placeholder="e.g. fineTuningOutput/final_model",
+                )
+                with ui.column().classes("w-full min-w-0 gap-0"):
+                    _field_label("Linked Fine-Tune Config (optional)")
+                    parent_select = (
+                        ui.select(
+                            options=platform._build_parent_config_options(),
+                            value=platform.selected_parent_config_id or "",
+                            on_change=platform.on_parent_config_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full")
+                    )
+                    platform.parent_config_select = parent_select
+                    platform.field_widgets["parent_config_id"] = parent_select
 
     elif key == "b":
         with ui.grid(columns=2).classes("w-full gap-4"):
@@ -1858,7 +2039,7 @@ def _build_side_panel(platform: PlatformUI) -> None:
                     container=ui.column().classes("w-full"),
                     field_widgets=platform.field_widgets,
                     build_config=platform.build_config_record,
-                    validate=validate_full_config,
+                    validate=platform.validate_current_config,
                     save=platform.save_to_db,
                     reset=platform.reset_to_defaults,
                     on_navigate=platform.navigate_to_field,
@@ -1873,6 +2054,7 @@ def _build_side_panel(platform: PlatformUI) -> None:
                 platform.generator_panel = build_generator_panel(
                     container=ui.column().classes("w-full"),
                     active_config_fn=platform.build_config_record,
+                    parent_config_fn=platform.get_selected_parent_config,
                     list_configs_fn=list_configs,
                     get_config_fn=get_config,
                 )

@@ -16,7 +16,9 @@ from app.codegen.planner import (
     ScriptPlan,
     build_script_filename,
     build_script_plan,
+    build_slurm_filename,
 )
+from app.codegen.slurm_gen import generate_slurm_script, package_bundle_zip
 from app.codegen.verify import (
     check_known_pitfalls,
     check_parameter_parity,
@@ -69,9 +71,9 @@ def generate_bundle(
 
     requirements_txt = generate_requirements_txt(cfg)
     config_json = cfg.model_dump_json(indent=2)
-    # SLURM launcher generation is added in issue #63.
-    slurm_script: str | None = None
-    _ = include_slurm
+    slurm_script: str | None = (
+        generate_slurm_script(cfg, plan=plan) if include_slurm else None
+    )
     script_sha256 = hashlib.sha256(script_code.encode("utf-8")).hexdigest()
 
     syntax_ok, syntax_error = check_syntax(script_code, filename=plan.script_filename)
@@ -109,5 +111,8 @@ __all__ = [
     "ScriptPlan",
     "build_script_filename",
     "build_script_plan",
+    "build_slurm_filename",
     "generate_bundle",
+    "generate_slurm_script",
+    "package_bundle_zip",
 ]

@@ -13,6 +13,7 @@ from app.store import (
     duplicate_config,
     find_by_hash,
     get_config,
+    get_parent_config_id,
     find_artifact_by_sha,
     get_artifact,
     get_run,
@@ -26,6 +27,7 @@ from app.store import (
     list_runs,
     list_scores_for_config,
     rename_config,
+    set_parent_config,
     upsert_score,
 )
 
@@ -49,7 +51,7 @@ def test_init_db_creates_required_columns(db_path):
     assert columns == {
         "config_id", "config_hash", "model_id", "task_type",
         "run_status", "created_at", "created_by", "notes", "payload_json",
-        "name",
+        "name", "parent_config_id",
     }
 
 
@@ -458,3 +460,43 @@ def test_existing_database_gains_name_and_artifacts(db_path):
     insert_artifact(example_bundle(cfg.config_id), db_path)
     assert list_configs(db_path)[0]["name"] == "C1"
     assert len(list_artifacts(cfg.config_id, db_path)) == 1
+
+
+# Issue #63: parent_config_id lineage tests.
+
+
+def test_parent_config_link_persists_and_clears(db_path):
+    ft = ConfigRecord(**defaults_for(MISTRAL_ID, "fine_tune"))
+    inf = ConfigRecord(**defaults_for(MISTRAL_ID, "inference"))
+    insert_config(ft, db_path)
+    insert_config(inf, db_path)
+
+    assert get_parent_config_id(inf.config_id, db_path) is None
+    set_parent_config(inf.config_id, ft.config_id, db_path)
+    assert get_parent_config_id(inf.config_id, db_path) == ft.config_id
+    rows = {row["config_id"]: row for row in list_configs(db_path)}
+    assert rows[inf.config_id]["parent_config_id"] == ft.config_id
+
+    set_parent_config(inf.config_id, None, db_path)
+    assert get_parent_config_id(inf.config_id, db_path) is None
+
+
+def test_parent_config_rejects_invalid_links_and_delete_clears_children(db_path):
+    ft = ConfigRecord(**defaults_for(MISTRAL_ID, "fine_tune"))
+    inf = ConfigRecord(**defaults_for(MISTRAL_ID, "inference"))
+    inf2 = ConfigRecord(**defaults_for(MISTRAL_ID, "inference"))
+    inf2.f.temperature = 0.7
+    insert_config(ft, db_path)
+    insert_config(inf, db_path)
+    insert_config(inf2, db_path)
+
+    with pytest.raises(ValueError, match="own parent"):
+        set_parent_config(ft.config_id, ft.config_id, db_path)
+    with pytest.raises(ValueError, match="fine_tune"):
+        set_parent_config(inf.config_id, inf2.config_id, db_path)
+    with pytest.raises(ValueError, match="Parent configuration not found"):
+        set_parent_config(inf.config_id, "missing-parent", db_path)
+
+    set_parent_config(inf.config_id, ft.config_id, db_path)
+    delete_config(ft.config_id, db_path)
+    assert get_parent_config_id(inf.config_id, db_path) is None

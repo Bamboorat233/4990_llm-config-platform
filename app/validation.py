@@ -368,9 +368,166 @@ def validate_cross_fields(cfg: ConfigRecord) -> list[ValidationIssue]:
     return issues
 
 
+def _dump_record(cfg: Any) -> dict[str, Any]:
+    """Accept either a ConfigRecord or a plain dict payload."""
+    return cfg.model_dump() if hasattr(cfg, "model_dump") else dict(cfg)
+
+
+def validate_pair_consistency(
+    fine_tune_cfg: ConfigRecord,
+    inference_cfg: ConfigRecord,
+) -> list[ValidationIssue]:
+    """Validate consistency between a linked fine-tune config and inference config.
+
+    Enforces Rule 7/8 and spec section 3.7 alignment across linked configs:
+    - Parent must be ``fine_tune`` and child must be ``inference``.
+    - Base ``a.model_id`` and ``c.label_values`` must match.
+    - ``p.verdict_parse_marker`` (and ``p.assistant_prompt``) must align with
+      the fine-tune config's ``p.assistant_prompt``.
+    - Prompt/evidence mismatches (``p.system_prompt``, ``p.user_prompt_template``,
+      ``p.chat_template_override``, ``c.evidence_answers_used``,
+      ``c.missing_answer_placeholder``) emit non-blocking warnings.
+    """
+    ft = _dump_record(fine_tune_cfg)
+    inf = _dump_record(inference_cfg)
+    issues: list[ValidationIssue] = []
+
+    ft_task = ft.get("task_type")
+    if ft_task != "fine_tune":
+        issues.append(
+            _issue(
+                "task_type",
+                "error",
+                f"Linked parent config must have task_type 'fine_tune', got '{ft_task}'.",
+            )
+        )
+
+    inf_task = inf.get("task_type")
+    if inf_task != "inference":
+        issues.append(
+            _issue(
+                "task_type",
+                "error",
+                f"Linked child config must have task_type 'inference', got '{inf_task}'.",
+            )
+        )
+
+    ft_model = _get(ft, "a.model_id") or ft.get("model_id")
+    inf_model = _get(inf, "a.model_id") or inf.get("model_id")
+    if ft_model != inf_model:
+        issues.append(
+            _issue(
+                "a.model_id",
+                "error",
+                f"Inference base model '{inf_model}' does not match linked fine-tune model '{ft_model}'; select the same base model.",
+            )
+        )
+
+    ft_assistant = _get(ft, "p.assistant_prompt")
+    inf_marker = _get(inf, "p.verdict_parse_marker")
+    inf_assistant = _get(inf, "p.assistant_prompt")
+
+    if _is_set(ft_assistant) and _is_set(inf_marker):
+        if str(ft_assistant).strip() != str(inf_marker).strip():
+            issues.append(
+                _issue(
+                    "p.verdict_parse_marker",
+                    "error",
+                    f"verdict_parse_marker ({inf_marker!r}) does not match the linked fine-tune assistant_prompt ({ft_assistant!r}); make them identical.",
+                )
+            )
+    elif _is_set(ft_assistant) and not _is_set(inf_marker):
+        issues.append(
+            _issue(
+                "p.verdict_parse_marker",
+                "error",
+                f"verdict_parse_marker is empty while the linked fine-tune assistant_prompt is {ft_assistant!r}; set them to match.",
+            )
+        )
+
+    if _is_set(ft_assistant) and _is_set(inf_assistant):
+        if str(ft_assistant).strip() != str(inf_assistant).strip():
+            issues.append(
+                _issue(
+                    "p.assistant_prompt",
+                    "warning",
+                    f"Inference assistant_prompt ({inf_assistant!r}) differs from linked fine-tune assistant_prompt ({ft_assistant!r}); align them to avoid drift.",
+                )
+            )
+
+    ft_labels = _get(ft, "c.label_values")
+    inf_labels = _get(inf, "c.label_values")
+    if ft_labels != inf_labels:
+        issues.append(
+            _issue(
+                "c.label_values",
+                "error",
+                f"Inference label_values ({inf_labels}) do not match linked fine-tune label_values ({ft_labels}); use the same label set.",
+            )
+        )
+
+    ft_sys = (_get(ft, "p.system_prompt") or "").strip()
+    inf_sys = (_get(inf, "p.system_prompt") or "").strip()
+    if ft_sys != inf_sys:
+        issues.append(
+            _issue(
+                "p.system_prompt",
+                "warning",
+                "Inference system_prompt differs from the linked fine-tune system_prompt; keep them aligned unless intentionally ablating.",
+            )
+        )
+
+    ft_user = (_get(ft, "p.user_prompt_template") or "").strip()
+    inf_user = (_get(inf, "p.user_prompt_template") or "").strip()
+    if ft_user != inf_user:
+        issues.append(
+            _issue(
+                "p.user_prompt_template",
+                "warning",
+                "Inference user_prompt_template differs from the linked fine-tune template; keep prompt formatting aligned.",
+            )
+        )
+
+    ft_tpl = _get(ft, "p.chat_template_override")
+    inf_tpl = _get(inf, "p.chat_template_override")
+    if (ft_tpl or None) != (inf_tpl or None):
+        issues.append(
+            _issue(
+                "p.chat_template_override",
+                "warning",
+                "Inference chat_template_override differs from the linked fine-tune config; verify chat templates match.",
+            )
+        )
+
+    ft_ans_used = _get(ft, "c.evidence_answers_used")
+    inf_ans_used = _get(inf, "c.evidence_answers_used")
+    if ft_ans_used != inf_ans_used:
+        issues.append(
+            _issue(
+                "c.evidence_answers_used",
+                "warning",
+                f"Inference evidence_answers_used ({inf_ans_used}) differs from linked fine-tune ({ft_ans_used}).",
+            )
+        )
+
+    ft_missing = _get(ft, "c.missing_answer_placeholder")
+    inf_missing = _get(inf, "c.missing_answer_placeholder")
+    if ft_missing != inf_missing:
+        issues.append(
+            _issue(
+                "c.missing_answer_placeholder",
+                "warning",
+                f"Inference missing_answer_placeholder ({inf_missing!r}) differs from linked fine-tune ({ft_missing!r}).",
+            )
+        )
+
+    return issues
+
+
 __all__ = [
     "KWARGS_WHITELISTS",
     "parse_kwarg_value",
     "validate_cross_fields",
     "validate_kwargs_section",
+    "validate_pair_consistency",
 ]
