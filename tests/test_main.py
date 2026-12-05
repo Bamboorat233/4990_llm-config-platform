@@ -324,3 +324,60 @@ def test_active_saved_config_tracks_selection_and_blocks_cleared_prompt(
     # Reset clears active_config_id
     platform.reset_to_defaults()
     assert platform.active_config_id is None
+
+
+def _add_kwarg(platform: Any, stage: str, key: str, value: str) -> None:
+    panel = platform.kwargs_panels[stage]
+    panel.add_row()
+    panel.row_records[-1]["key_widget"].value = key
+    panel.row_records[-1]["val_widget"].value = value
+
+
+def test_load_and_duplicate_keep_h_extra_kwargs(isolated_db: Any) -> None:
+    """Loading or duplicating a saved config must restore its h kwargs."""
+    from app.main import create_app
+
+    platform = create_app()
+    _add_kwarg(platform, "generate", "num_beams", "1")
+    cfg = platform.build_config_record()
+    assert cfg.h["generate"] == {"num_beams": 1}
+    platform.save_to_db(cfg)
+
+    platform.reset_to_defaults()
+    assert platform.form_state["h"].get("generate", {}) == {}
+
+    platform.load_saved_config(cfg.config_id)
+    assert platform.form_state["h"]["generate"] == {"num_beams": 1}
+    assert platform.build_config_record().h["generate"] == {"num_beams": 1}
+
+    platform.reset_to_defaults()
+    platform.duplicate_saved_config(cfg.config_id)
+    assert platform.build_config_record().h["generate"] == {"num_beams": 1}
+
+
+def test_load_and_duplicate_notify_before_list_refresh(
+    isolated_db: Any, monkeypatch: Any
+) -> None:
+    """ui.notify must run before the card list is rebuilt (slot deleted otherwise)."""
+    import app.main as main_mod
+
+    platform = main_mod.create_app()
+    cfg = platform.build_config_record()
+    platform.save_to_db(cfg)
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        main_mod.ui, "notify", lambda *a, **k: events.append("notify")
+    )
+    real_refresh = platform.refresh_saved_configs_list
+    monkeypatch.setattr(
+        platform,
+        "refresh_saved_configs_list",
+        lambda: (events.append("refresh"), real_refresh())[1],
+    )
+
+    platform.load_saved_config(cfg.config_id)
+    assert events[-2:] == ["notify", "refresh"]
+    events.clear()
+    platform.duplicate_saved_config(cfg.config_id)
+    assert events[-2:] == ["notify", "refresh"]

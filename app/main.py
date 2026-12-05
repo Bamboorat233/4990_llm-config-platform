@@ -1208,8 +1208,11 @@ class PlatformUI:
                         widget.value = val
 
             for stage, panel in self.kwargs_panels.items():
+                # Snapshot first: panel.clear() empties the shared h_state dict.
+                existing_kwargs = copy.deepcopy(
+                    self.form_state.get("h", {}).get(stage, {})
+                )
                 panel.clear()
-                existing_kwargs = self.form_state.get("h", {}).get(stage, {})
                 for k, v in existing_kwargs.items():
                     val_str = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
                     panel.add_row(initial_key=k, initial_val=val_str)
@@ -1373,8 +1376,9 @@ class PlatformUI:
             parent_id if cfg.task_type == "inference" else None
         )
         self.load_state(cfg.model_dump())
-        self.refresh_saved_configs_list()
+        # Notify before the list refresh: the refresh deletes the clicked card's slot.
         ui.notify(f"Loaded config {config_id[:8]}", type="positive")
+        self.refresh_saved_configs_list()
 
     def duplicate_saved_config(self, config_id: str) -> None:
         """Clone a saved config as an unsaved draft with a new ID and timestamp."""
@@ -1385,12 +1389,12 @@ class PlatformUI:
             parent_id if clone.task_type == "inference" else None
         )
         self.load_state(clone.model_dump())
-        self.refresh_saved_configs_list()
         ui.notify(
             f"Duplicated config {config_id[:8]} as new draft ({clone.config_id[:8]}). "
             "Edit and save to persist.",
             type="info",
         )
+        self.refresh_saved_configs_list()
 
     def delete_saved_config(self, config_id: str) -> None:
         """Permanently remove a saved config and refresh the drawer list."""
