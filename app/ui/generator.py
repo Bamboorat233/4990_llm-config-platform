@@ -305,7 +305,7 @@ class GeneratorPanel:
                             )
                             self.save_artifact_button = (
                                 ui.button(
-                                    "Save Artifact",
+                                    "Save DB",
                                     icon="bookmark_add",
                                     on_click=self.save_artifact,
                                 )

@@ -111,7 +111,7 @@ flowchart TD
         Schemas --> Planner["app/codegen/planner.py (Pre-flight gate & ScriptPlan)"]
         Planner --> Generators["fine_tune_gen.py / inference_gen.py / deps_gen.py / slurm_gen.py"]
         Generators --> Verifier["app/codegen/verify.py (Syntax, Parity, Pitfalls, Markers)"]
-        Verifier --> ExportUI["app/ui/generator.py (.py, .txt, .json, .sh, .zip, Save Artifact)"]
+        Verifier --> ExportUI["app/ui/generator.py (.py, .txt, .json, .sh, .zip, Save DB)"]
     end
 
     ExportUI -->|Save GenerationResult| Store
@@ -330,7 +330,7 @@ erDiagram
 3. **`scores`**:
    - **`run_id PRIMARY KEY REFERENCES runs(run_id)`**: Stores at most one `ScoreReport` per run. `upsert_score()` uses `ON CONFLICT (run_id) DO UPDATE` so re-scoring with corrected gold labels updates the row cleanly.
 4. **`artifacts`**:
-   - **`UNIQUE (config_id, script_sha256)`**: Persisted when the user clicks **Save Artifact**, **Download .py**, or **Download Bundle (.zip)** on a saved config. Downloading the same script again reuses the existing `artifact_id`. Deleting a config cascade-deletes its `artifacts` rows (`delete_config`). `find_artifact_by_sha(script_sha256)` traces any script file back to its saved config.
+   - **`UNIQUE (config_id, script_sha256)`**: Persisted when the user clicks **Save DB**, **Download .py**, or **Download Bundle (.zip)** on a saved config. Downloading the same script again reuses the existing `artifact_id`. Deleting a config cascade-deletes its `artifacts` rows (`delete_config`). `find_artifact_by_sha(script_sha256)` traces any script file back to its saved config.
 
 ---
 
@@ -469,7 +469,7 @@ Click the top-left menu icon to open **Saved Configurations**:
    - **6/6 Pitfalls Fixed**
    - **Parser-Compatible**
 4. Review the four tabs in the code viewer: **Python Script (.py)**, **requirements.txt**, **config.json**, and **SLURM Launcher (.sh)**.
-5. Click **Copy**, **Download .py**, **Download Bundle (.zip)**, or **Save Artifact**. If you export from a saved config, the `GenerationResult` is recorded in SQLite `artifacts` and shown in the artifact history strip.
+5. Click **Copy**, **Download .py**, **Download Bundle (.zip)**, or **Save DB**. If you export from a saved config, the `GenerationResult` is recorded in SQLite `artifacts` and shown in the artifact history strip.
 
 ### 6.4 Tab 4: Run Results (`app/ui/results.py`)
 

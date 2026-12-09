@@ -87,7 +87,7 @@ Open `http://localhost:8080` in a browser.
 ### Typical workflow
 
 1. **Configure & Validate:** Pick a model and task type, enter the prompts and components `a`-`h` (optionally setting `a.adapter_path` and linking a parent `fine_tune` config for inference), check live validation and **Prompt Preview**, and save to SQLite from **Validation & JSON**.
-2. **Script Export:** Open **Script Export**, choose `Active Form` or a saved config, inspect the four green verification badges, review `.py` / `requirements.txt` / `config.json` / `.sh`, and click **Download .py**, **Download Bundle (.zip)**, or **Save Artifact**.
+2. **Script Export:** Open **Script Export**, choose `Active Form` or a saved config, inspect the four green verification badges, review `.py` / `requirements.txt` / `config.json` / `.sh`, and click **Download .py**, **Download Bundle (.zip)**, or **Save DB**.
 3. **Run on Fir:** Transfer the bundle to Fir and submit it with `sbatch`.
 4. **Run Results:** Upload the SLURM log in **Run Results**, link the saved config, provide gold labels for inference runs, inspect Exact vs. Inclusive metrics and anomalies, and click **Save Run & Score** or **Export Markdown**.
 5. **Compare:** Open **Compare**, select **Config A (Baseline)** and **Config B (Candidate)** (and optionally specific runs), review parameter diffs, metric deltas (`B - A`), and comparability warnings, and export Markdown.
@@ -106,7 +106,7 @@ flowchart TD
     Schema <--> Store[(app/store.py -> data/platform.db: configs, runs, scores, artifacts)]
 
     Schema --> Codegen[app/codegen/: Planner, Fine-Tune/Inference, Deps, SLURM, Verify]
-    Codegen --> ExportUI[2. Script Export Tab: .py, requirements.txt, config.json, .sh, .zip, Save Artifact]
+    Codegen --> ExportUI[2. Script Export Tab: .py, requirements.txt, config.json, .sh, .zip, Save DB]
     ExportUI -->|Save artifact| Store
     ExportUI -->|Push verified bundle| Fir[AllianceCan Fir HPC via sbatch]
 
@@ -188,7 +188,7 @@ The right-hand workbench panel provides six tabs covering all four core workflow
 2. **Inspect Pre-Flight Gate:** Blocking `error` issues appear in a red **Generation Blocked** banner; non-blocking `warning` issues appear in an amber **Pre-Flight Warnings** banner.
 3. **Check Verification Badges:** Confirm all four badges are green: **Syntax OK**, **Parameter Parity (0 diffs)**, **6/6 Pitfalls Fixed**, and **Parser-Compatible**, alongside the script's `sha256` prefix and saved-artifact history.
 4. **Inspect Generated Files:** Switch across the **Python Script (.py)**, **requirements.txt**, **config.json**, and **SLURM Launcher (.sh)** (`run_<task>_<id8>.sh`) tabs and click **Copy** for the active viewer.
-5. **Export or Record:** Click **Download .py** for the Python script alone, **Download Bundle (.zip)** for the complete archive (`<stem>_bundle.zip` containing `.py`, `requirements.txt`, `config.json`, and `.sh`), or **Save Artifact** to persist the `GenerationResult` into SQLite `artifacts` (downloads also auto-record when the config is saved).
+5. **Export or Record:** Click **Download .py** for the Python script alone, **Download Bundle (.zip)** for the complete archive (`<stem>_bundle.zip` containing `.py`, `requirements.txt`, `config.json`, and `.sh`), or **Save DB** to persist the `GenerationResult` into SQLite `artifacts` (downloads also auto-record when the config is saved).
 
 [![Script Export Panel](./img/image3.png)](./img/image3.png)
 
