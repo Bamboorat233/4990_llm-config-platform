@@ -25,6 +25,7 @@ from app.codegen import (
 from app.codegen.slurm_gen import build_slurm_filename
 from app.schemas import ConfigRecord, ValidationIssue
 from app.store import (
+    find_by_hash,
     get_config,
     get_parent_config_id,
     insert_artifact,
@@ -775,19 +776,36 @@ class GeneratorPanel:
         if result is None:
             self._safe_notify("Generate a valid script first.", type="warning")
             return None
+        payload = dict(result)
         try:
-            artifact_id = self._insert_artifact_fn(dict(result))
+            artifact_id = self._insert_artifact_fn(payload)
         except ValueError:
-            self.artifact_badge_label.text = "Config not saved yet"
-            self.artifact_badge_label.classes(replace="info-tag tag-warning text-xs")
-            self.artifact_status_label.text = (
-                "Save configuration first to store artifacts."
-            )
-            self._safe_notify(
-                "Save the configuration first before saving its script artifact.",
-                type="warning",
-            )
-            return None
+            saved_id = None
+            cfg_hash = payload.get("config_hash")
+            if isinstance(cfg_hash, str) and cfg_hash:
+                try:
+                    saved_id = find_by_hash(cfg_hash, self._db_path)
+                except Exception:
+                    saved_id = None
+            if saved_id is not None:
+                payload["config_id"] = saved_id
+                result["config_id"] = saved_id
+                try:
+                    artifact_id = self._insert_artifact_fn(payload)
+                except Exception as exc:
+                    self._safe_notify(f"Could not save artifact: {exc}", type="warning")
+                    return None
+            else:
+                self.artifact_badge_label.text = "Config not saved yet"
+                self.artifact_badge_label.classes(replace="info-tag tag-warning text-xs")
+                self.artifact_status_label.text = (
+                    "Save configuration first to store artifacts."
+                )
+                self._safe_notify(
+                    "Save the configuration first before saving its script artifact.",
+                    type="warning",
+                )
+                return None
         except Exception as exc:
             self._safe_notify(f"Could not save artifact: {exc}", type="warning")
             return None

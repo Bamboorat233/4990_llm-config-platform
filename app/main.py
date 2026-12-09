@@ -1147,6 +1147,16 @@ class PlatformUI:
 
         return ConfigRecord(**payload)
 
+    def build_active_export_config(self) -> ConfigRecord:
+        """Build the active form config, reusing its saved config_id if unchanged."""
+        cfg = self.build_config_record()
+        fp = config_fingerprint(cfg)
+        existing_id = find_by_hash(fp)
+        if existing_id is not None:
+            cfg.config_id = existing_id
+            cfg.config_hash = fp
+        return cfg
+
     def load_state(self, new_state: dict[str, Any]) -> None:
         """Populate all form widgets from a dictionary state."""
         self.is_batch_updating = True
@@ -2071,7 +2081,7 @@ def _build_side_panel(platform: PlatformUI) -> None:
             with ui.tab_panel("export").classes("p-4"):
                 platform.generator_panel = build_generator_panel(
                     container=ui.column().classes("w-full"),
-                    active_config_fn=platform.build_config_record,
+                    active_config_fn=platform.build_active_export_config,
                     parent_config_fn=platform.get_selected_parent_config,
                     list_configs_fn=list_configs,
                     get_config_fn=get_config,
